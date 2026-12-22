@@ -24,7 +24,7 @@ use panel::{ControlPanel, PanelAction, PanelState, PanelTab};
 use renderer::D2DRenderer;
 use seasons::{cycle_season_mode, holiday_meta, resolve_season_mode, ToyKind};
 use sim::{fmt_hms, Simulation};
-use sound::play_alert;
+use sound::{play_alert, play_ui_sfx, UiSfx};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -372,12 +372,12 @@ impl AppState {
             }
             PanelAction::CdTest => {
                 let total = ((self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60).max(60);
-                self.sim.trigger_reminder("Đếm ngược (Thử)", format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)), "Đếm ngược", accent);
+                self.sim.trigger_reminder("Đếm ngược (Thử)", format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)), "Đếm ngược", self.cfg.cat_count, accent);
                 if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
             }
             PanelAction::EyeToggle => self.sim.eye_running = !self.sim.eye_running,
             PanelAction::EyeTest => {
-                self.sim.trigger_reminder("Nghỉ mắt 20-20-20", "Nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!", "20 phút", accent);
+                self.sim.trigger_reminder("Nghỉ mắt 20-20-20", "Nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!", "20 phút", self.cfg.cat_count, accent);
                 if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
             }
             PanelAction::ToggleSound => { self.cfg.sound_on = !self.cfg.sound_on; self.save(); }
@@ -421,7 +421,7 @@ impl AppState {
             }
             PanelAction::DemoReminder => {
                 let msg = self.cfg.reminders.iter().find(|r| r.on).map(|r| r.text.clone()).unwrap_or_else(|| "Uống 1 ly nước & giãn cơ!".to_string());
-                self.sim.trigger_reminder(format!("Nhắc việc · {h:02}:{mi:02}"), msg, "Thử ngay", accent);
+                self.sim.trigger_reminder(format!("Nhắc việc · {h:02}:{mi:02}"), msg, "Thử ngay", self.cfg.cat_count, accent);
                 if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
             }
             PanelAction::BackToNormal => {
@@ -539,8 +539,19 @@ impl AppState {
                 ov.render(&self.renderer, &self.sim, self.cfg.cat_count, self.cfg.season_fx, season, holiday, dark, self.panel.visible, accent, self.cfg.house_x, self.house_drag_moved);
             }
             self.overlay_dirty = false;
-            if let (Some(rem), Some(tb)) = (self.sim.active_reminder.clone(), self.primary_taskbar().cloned()) {
-                self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[0].x, tb.dpi, &rem, dark, accent);
+            if let Some(tb) = self.primary_taskbar().cloned() {
+                let max_slot = self.cfg.cat_count.saturating_sub(1);
+                if let Some(rem) = self.sim.active_reminder.clone() {
+                    let ci = rem.cat_idx.min(max_slot);
+                    self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &rem, dark, accent);
+                } else if let Some(q) = self.sim.ambient_quote.clone() {
+                    let ci = q.cat_idx.min(max_slot);
+                    let st_name = STYLES[self.sim.cats[ci].style_idx % STYLES.len()].name;
+                    let speaker = format!("Bé {} · {st_name}", ci + 1);
+                    self.bubble.show_quote_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &speaker, &q.text, dark, accent);
+                } else {
+                    self.bubble.hide();
+                }
             } else {
                 self.bubble.hide();
             }
@@ -904,13 +915,40 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     if let Some(app) = b.as_mut() {
                         let lx = x / app.panel.scale;
                         let ly = y / app.panel.scale;
-                        let act = app.panel.hit_test(lx, ly);
+                        let (act, rect) = app.panel.hit_test_with_rect(lx, ly);
+                        if !matches!(act, PanelAction::None) {
+                            app.panel.trigger_click_fx(lx, ly, rect);
+                        }
                         if matches!(act, PanelAction::SetSpeed(_)) {
                             app.panel.drag_speed = true;
                             let sp = app.panel.speed_from_x(lx);
                             app.handle_panel_action(PanelAction::SetSpeed(sp));
                         } else if !matches!(act, PanelAction::None) {
+                            let sfx = match &act {
+                                PanelAction::DropFish | PanelAction::DropYarn | PanelAction::DropHoliday => Some(UiSfx::Toy),
+                                PanelAction::CdTest | PanelAction::EyeTest | PanelAction::DemoReminder | PanelAction::TestSound | PanelAction::CycleSound => None,
+                                PanelAction::ToggleCrossApps => Some(if !app.cfg.cross_apps { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleEco => Some(if !app.cfg.eco_30fps { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleStatic => Some(if !app.cfg.is_static { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleCpu => Some(if !app.cfg.react_cpu { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleNight => Some(if !app.cfg.react_night { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleAutostart => Some(if !app.cfg.autostart { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleSeasonFx => Some(if !app.cfg.season_fx { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleSound => Some(if !app.cfg.sound_on { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleMeeting => Some(if !app.sim.meeting_mode { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
+                                PanelAction::ToggleReminder(id) => {
+                                    let next_on = app.cfg.reminders.iter().find(|r| r.id == *id).map(|r| !r.on).unwrap_or(true);
+                                    Some(if next_on { UiSfx::ToggleOn } else { UiSfx::ToggleOff })
+                                }
+                                _ => Some(UiSfx::Click),
+                            };
+                            let allow_sfx = app.cfg.sound_on || matches!(act, PanelAction::ToggleSound);
                             app.handle_panel_action(act);
+                            if allow_sfx && app.cfg.sound_on {
+                                if let Some(s) = sfx {
+                                    play_ui_sfx(s);
+                                }
+                            }
                         }
                     }
                 }
@@ -970,7 +1008,11 @@ unsafe extern "system" fn bubble_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         match act {
                             BubbleAction::Done => {
                                 app.sim.active_reminder = None;
+                                app.sim.ambient_quote = None;
                                 app.bubble.hide();
+                                if app.cfg.sound_on {
+                                    play_ui_sfx(UiSfx::Click);
+                                }
                             }
                             BubbleAction::Snooze => {
                                 let (_, _, _, h, mi, _) = local_datetime();
@@ -978,6 +1020,9 @@ unsafe extern "system" fn bubble_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                                 app.sim.snooze_active_reminder(&mut app.cfg, &format!("{h:02}:{mi:02}"), accent);
                                 app.save();
                                 app.bubble.hide();
+                                if app.cfg.sound_on {
+                                    play_ui_sfx(UiSfx::Click);
+                                }
                             }
                             BubbleAction::None => {}
                         }

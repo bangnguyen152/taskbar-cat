@@ -174,11 +174,46 @@ pub struct WeatherParticle {
 
 #[derive(Debug, Clone)]
 pub struct ActiveReminder {
+    pub cat_idx: usize,
     pub title: String,
     pub msg: String,
     pub rep: String,
     pub raw_text: String,
 }
+
+#[derive(Debug, Clone)]
+pub struct AmbientQuote {
+    pub cat_idx: usize,
+    pub text: String,
+    pub ttl: f32,
+}
+
+const AMBIENT_QUOTES: &[&str] = &[
+    "Uống một ngụm nước cho tỉnh táo nhé~",
+    "Thẳng lưng lên nào, đừng gù vai nha!",
+    "Nhìn xa 20 giây cho đỡ mỏi mắt đi bạn!",
+    "Xoay cổ nhẹ một vòng cho thư giãn nào.",
+    "Thả lỏng vai xuống một chút nha~",
+    "Hít sâu... rồi thở ra thật chậm nào.",
+    "Đứng dậy vươn vai 30 giây cho khỏe!",
+    "Nhớ chớp mắt đều kẻo khô mắt nhé!",
+    "Làm từng bước nhỏ rồi cũng tới đích.",
+    "Hôm nay bạn đã cố gắng rất tốt rồi!",
+    "Chậm một chút nhưng chắc chắn nhé~",
+    "Mọi việc lớn đều bắt đầu từ bước đầu tiên.",
+    "Nghỉ ngơi đúng lúc cũng là tiến bước.",
+    "Tập trung 1 việc tại 1 thời điểm thôi nào!",
+    "Bình tĩnh nhé, mọi chuyện đều có cách giải quyết.",
+    "Đừng quên mỉm cười một cái nha!",
+    "Nhớ bấm Ctrl+S lưu việc đang làm nhé!",
+    "Dọn bớt tab trình duyệt cho đỡ rối nào~",
+    "Kiểm tra lại lịch hẹn hôm nay chưa bạn?",
+    "Gần xong rồi, cố thêm chút nữa thôi!",
+    "Uống nước + vươn vai = hồi 100% năng lượng!",
+    "Mèo đang cổ vũ bạn từ thanh taskbar đây~",
+    "Ngủ đủ giấc thì ngày mai mới thật khỏe nhé!",
+    "Tắt bớt thông báo phiền để làm việc sâu nha.",
+];
 
 #[derive(Debug, Clone)]
 pub struct Rng(u64);
@@ -239,6 +274,8 @@ pub struct Simulation {
     pub eye_running: bool,
     pub eye_sec: u32,
     pub active_reminder: Option<ActiveReminder>,
+    pub ambient_quote: Option<AmbientQuote>,
+    pub quote_cooldown: f32,
     pub time_sec: f32,
     pub rng: Rng,
 }
@@ -270,6 +307,8 @@ impl Simulation {
             eye_running: false,
             eye_sec: 20 * 60,
             active_reminder: None,
+            ambient_quote: None,
+            quote_cooldown: 38.0,
             time_sec: 0.0,
             rng: Rng::new(seed),
         }
@@ -486,23 +525,27 @@ impl Simulation {
         false
     }
 
-    pub fn trigger_reminder(&mut self, title: impl Into<String>, msg: impl Into<String>, rep: impl Into<String>, accent: u32) {
+    pub fn trigger_reminder(&mut self, title: impl Into<String>, msg: impl Into<String>, rep: impl Into<String>, cat_count: usize, accent: u32) {
         if self.meeting_mode {
             return;
         }
+        let count = cat_count.clamp(1, 3);
+        let chosen = (self.rng.next_f32() * count as f32) as usize % count;
         let msg = msg.into();
+        self.ambient_quote = None;
         self.active_reminder = Some(ActiveReminder {
+            cat_idx: chosen,
             title: title.into(),
             raw_text: msg.clone(),
             msg,
             rep: rep.into(),
         });
-        if !self.is_inside_gap(self.cats[0].x) {
-            let ni = self.nearest_gap_index(self.cats[0].x);
-            self.start_crossing(0, ni);
+        if !self.is_inside_gap(self.cats[chosen].x) {
+            let ni = self.nearest_gap_index(self.cats[chosen].x);
+            self.start_crossing(chosen, ni);
         }
-        self.cats[0].trigger_jump(9.0);
-        let cx = self.cats[0].x;
+        self.cats[chosen].trigger_jump(9.0);
+        let cx = self.cats[chosen].x;
         self.emit_burst(cx, FOOT_Y - 22.0, ParticleKind::Spark, 6, accent);
     }
 
@@ -520,7 +563,7 @@ impl Simulation {
                 fired_key: String::new(),
             });
             cfg.reminders.sort_by(|a, b| a.time.cmp(&b.time));
-            let cx = self.cats[0].x;
+            let cx = self.cats[rem.cat_idx.min(2)].x;
             self.add_popup(cx, 34.0, "+5 phút", accent);
         }
     }
@@ -543,7 +586,7 @@ impl Simulation {
             }
         }
         if let Some((t, m, rep)) = triggered {
-            self.trigger_reminder(t, m, rep, accent);
+            self.trigger_reminder(t, m, rep, cfg.cat_count, accent);
             alert = true;
         }
         if self.cd_running {
@@ -558,6 +601,7 @@ impl Simulation {
                     "Hết giờ đếm ngược",
                     format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)),
                     "Đếm ngược",
+                    cfg.cat_count,
                     accent,
                 );
                 alert = true;
@@ -573,6 +617,7 @@ impl Simulation {
                     "Nghỉ mắt 20-20-20",
                     "Hãy nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!",
                     "20 phút",
+                    cfg.cat_count,
                     accent,
                 );
                 alert = true;
@@ -900,7 +945,7 @@ impl Simulation {
                     } else {
                         c.chasing_toy = false;
                     }
-                } else if self.active_reminder.is_some() && c.idx == 0 {
+                } else if self.active_reminder.as_ref().map(|r| r.cat_idx) == Some(c.idx) {
                     c.chasing_toy = false;
                     c.mood = CatMood::Happy;
                     if !c.is_jumping && (c.t * 3.8).sin() > 0.94 {
@@ -1135,6 +1180,28 @@ impl Simulation {
             }
         }
 
+        // Random ambient cat quote (~10s duration) when awake and no formal reminder is active.
+        let sleeping_night = self.night && cfg.react_night;
+        if let Some(ref mut q) = self.ambient_quote {
+            q.ttl -= dt;
+            if q.ttl <= 0.0 || self.active_reminder.is_some() || sleeping_night {
+                self.ambient_quote = None;
+            }
+        } else if !cfg.is_static && self.active_reminder.is_none() && !sleeping_night {
+            self.quote_cooldown -= dt;
+            if self.quote_cooldown <= 0.0 {
+                let chosen = (self.rng.next_f32() * count as f32) as usize % count;
+                let q_idx = (self.rng.next_f32() * AMBIENT_QUOTES.len() as f32) as usize % AMBIENT_QUOTES.len();
+                self.ambient_quote = Some(AmbientQuote {
+                    cat_idx: chosen,
+                    text: AMBIENT_QUOTES[q_idx].to_string(),
+                    ttl: 10.0,
+                });
+                self.quote_cooldown = 75.0 + self.rng.next_f32() * 90.0;
+                self.cats[chosen].trigger_jump(6.0);
+            }
+        }
+
         // Particles & popups
         self.particles.retain_mut(|pt| {
             pt.x += pt.vx * dt;
@@ -1306,5 +1373,36 @@ mod tests {
         assert!((custom_x - 850.0).abs() < 1e-3);
         assert!(sim.is_house_hit(1280.0, Some(850.0), 850.0, FOOT_Y - 10.0));
         assert!(!sim.is_house_hit(1280.0, Some(850.0), def_x, FOOT_Y - 10.0));
+    }
+
+    #[test]
+    fn reminder_picks_random_cat_across_active_count() {
+        let mut cfg = AppConfig::default();
+        cfg.cat_count = 3;
+        let mut sim = Simulation::new(&cfg, 99);
+        let mut seen = [false; 3];
+        for _ in 0..40 {
+            sim.trigger_reminder("Test", "Msg", "1 lần", cfg.cat_count, 0xf59e0b);
+            let idx = sim.active_reminder.as_ref().unwrap().cat_idx;
+            assert!(idx < 3);
+            seen[idx] = true;
+        }
+        assert!(seen[0] && seen[1] && seen[2], "expected all 3 cats to be picked: {seen:?}");
+    }
+
+    #[test]
+    fn ambient_quote_triggers_and_expires_after_10s() {
+        let mut cfg = AppConfig::default();
+        cfg.cat_count = 2;
+        let mut sim = Simulation::new(&cfg, 77);
+        sim.quote_cooldown = 0.02;
+        sim.update(&cfg, 1200.0, 0.03, 2026, 12, 22, 0xf59e0b);
+        let q = sim.ambient_quote.as_ref().expect("quote should trigger");
+        assert!(q.cat_idx < 2);
+        assert!((q.ttl - 10.0).abs() < 0.1);
+        for _ in 0..220 {
+            sim.update(&cfg, 1200.0, 0.05, 2026, 12, 22, 0xf59e0b);
+        }
+        assert!(sim.ambient_quote.is_none());
     }
 }

@@ -108,6 +108,24 @@ struct HitRect {
     action: PanelAction,
 }
 
+#[derive(Debug, Clone)]
+struct PanelRipple {
+    x: f32,
+    y: f32,
+    t: f32,
+    dur: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PressFlash {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    t: f32,
+    dur: f32,
+}
+
 impl HitRect {
     fn contains(&self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
@@ -153,6 +171,8 @@ pub struct ControlPanel {
     pub bg_time: f32,
     last_bg_draw: Instant,
     pub drag_speed: bool,
+    ripples: Vec<PanelRipple>,
+    press_flash: Option<PressFlash>,
     ime_applied: Option<(bool, i32)>,
     last_font_scale_pct: i32,
     last_dark: Option<bool>,
@@ -262,6 +282,8 @@ impl ControlPanel {
             bg_time: 0.0,
             last_bg_draw: Instant::now(),
             drag_speed: false,
+            ripples: Vec::new(),
+            press_flash: None,
             ime_applied: Some((false, (scale * 100.0).round() as i32)),
             last_font_scale_pct: (scale * 100.0).round() as i32,
             last_dark: None,
@@ -343,13 +365,23 @@ impl ControlPanel {
         }
     }
 
-    pub fn hit_test(&self, lx: f32, ly: f32) -> PanelAction {
+    pub fn hit_test_with_rect(&self, lx: f32, ly: f32) -> (PanelAction, Option<(f32, f32, f32, f32)>) {
         for h in self.hits.iter().rev() {
             if h.contains(lx, ly) {
-                return h.action.clone();
+                return (h.action.clone(), Some((h.x, h.y, h.w, h.h)));
             }
         }
-        PanelAction::None
+        (PanelAction::None, None)
+    }
+
+    pub fn trigger_click_fx(&mut self, lx: f32, ly: f32, rect: Option<(f32, f32, f32, f32)>) {
+        self.ripples.push(PanelRipple { x: lx, y: ly, t: 0.0, dur: 0.34 });
+        if self.ripples.len() > 6 {
+            self.ripples.remove(0);
+        }
+        if let Some((x, y, w, h)) = rect {
+            self.press_flash = Some(PressFlash { x, y, w, h, t: 0.0, dur: 0.20 });
+        }
     }
 
     pub fn speed_from_x(&self, lx: f32) -> f32 {
@@ -391,6 +423,20 @@ impl ControlPanel {
             redraw = true;
         } else if self.thumb_pos != target {
             self.thumb_pos = target;
+            redraw = true;
+        }
+        if !self.ripples.is_empty() {
+            for r in &mut self.ripples {
+                r.t += dt;
+            }
+            self.ripples.retain(|r| r.t < r.dur);
+            redraw = true;
+        }
+        if let Some(ref mut f) = self.press_flash {
+            f.t += dt;
+            if f.t >= f.dur {
+                self.press_flash = None;
+            }
             redraw = true;
         }
         redraw
@@ -1079,6 +1125,33 @@ impl ControlPanel {
             draw_text(cfg_loc.footer_label(), 16.0, PANEL_H - 33.0, 270.0, 32.0, 11.2, false, TextAlign::Left, &b_mut);
             let foot_r = format!("{fps} FPS · {} ♥", sim.total_pets);
             draw_mono(&foot_r, 296.0, PANEL_H - 33.0, 184.0, 32.0, 11.2, true, TextAlign::Right, &b_grn);
+
+            // Button press highlight + expanding ripple rings
+            if let Some(ref f) = self.press_flash {
+                let u = (f.t / f.dur).clamp(0.0, 1.0);
+                let a = (1.0 - u) * (1.0 - u);
+                let rad = (f.h * 0.45).min(14.0);
+                if let (Ok(fill_b), Ok(ring_b)) = (
+                    make_brush(&rt, hex_cf(accent, a * if dark { 0.24 } else { 0.18 })),
+                    make_brush(&rt, hex_cf(accent, a * 0.72)),
+                ) {
+                    rt.FillRoundedRectangle(&rrf(f.x, f.y, f.w, f.h, rad), &fill_b);
+                    rt.DrawRoundedRectangle(&rrf(f.x, f.y, f.w, f.h, rad), &ring_b, 1.4, None);
+                }
+            }
+            for r in &self.ripples {
+                let u = (r.t / r.dur).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - u).powi(3);
+                let rad = 5.0 + ease * 36.0;
+                let a = (1.0 - u).powf(1.5);
+                if let (Ok(rb), Ok(fb)) = (
+                    make_brush(&rt, hex_cf(accent, a * 0.52)),
+                    make_brush(&rt, hex_cf(accent, a * 0.16)),
+                ) {
+                    rt.FillEllipse(&el(r.x, r.y, rad * 0.65, rad * 0.65), &fb);
+                    rt.DrawEllipse(&el(r.x, r.y, rad, rad), &rb, 1.6 * (1.0 - u * 0.5), None);
+                }
+            }
 
             if rt.EndDraw(None, None).is_err() {
                 let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp);
