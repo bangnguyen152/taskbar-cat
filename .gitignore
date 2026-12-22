@@ -1,0 +1,10 @@
+/target/
+/target_rel/
+/dist/
+/mockups/
+/release/
+config.json
+*.bak
+*.new
+*.tmp
+*.pdb

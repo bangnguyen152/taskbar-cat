@@ -1,0 +1,885 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod autostart;
+mod bubble;
+mod config;
+mod overlay;
+mod panel;
+mod renderer;
+mod seasons;
+mod sim;
+mod sound;
+mod styles;
+mod taskbar;
+mod tray;
+mod updater;
+
+use bubble::{BubbleAction, ReminderBubble};
+use config::{
+    load_config_from, resolve_config_path, save_config_to, AppConfig, ConfigLocation, MouseMode,
+    ReminderItem, RepeatMode, ThemeMode,
+};
+use overlay::TaskbarOverlay;
+use panel::{ControlPanel, PanelAction, PanelState, PanelTab};
+use renderer::D2DRenderer;
+use seasons::{cycle_season_mode, holiday_meta, resolve_season_mode, ToyKind};
+use sim::{fmt_hms, Simulation};
+use sound::play_alert;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use styles::STYLES;
+use taskbar::{
+    discover_taskbars_fast, is_fullscreen_or_busy, local_datetime, start_uia_gap_worker,
+    system_prefers_dark, CpuMonitor, TaskbarInfo,
+};
+use tray::{
+    TrayIcon, MENU_CHECK_UPDATE, MENU_DROP_FISH, MENU_DROP_YARN, MENU_MEETING, MENU_OPEN_PANEL,
+    MENU_QUIT, WM_TRAYICON,
+};
+use updater::{UpdateState, WM_UPDATE_RESTART};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, DispatchMessageW, GetCursorPos, PeekMessageW, PostQuitMessage,
+    RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+};
+
+const HOTKEY_MEETING: i32 = 1;
+const TIMER_ONE_SEC: usize = 1;
+const APP_VERSION: &str = "1.0.0";
+
+struct AppState {
+    cfg_path: PathBuf,
+    cfg_loc: ConfigLocation,
+    cfg: AppConfig,
+    sim: Simulation,
+    renderer: D2DRenderer,
+    overlays: Vec<TaskbarOverlay>,
+    taskbars: Vec<TaskbarInfo>,
+    uia_gaps: Arc<Mutex<Option<Vec<sim::Gap>>>>,
+    panel: ControlPanel,
+    bubble: ReminderBubble,
+    tray: TrayIcon,
+    cpu: CpuMonitor,
+    upd_state: Arc<Mutex<UpdateState>>,
+    system_dark: bool,
+    fps_frames: u32,
+    fps_last: Instant,
+    measured_fps: u32,
+    last_frame: Instant,
+    quit: bool,
+    last_date: (i32, u32, u32),
+}
+
+thread_local! {
+    static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+}
+
+impl AppState {
+    fn is_dark(&self) -> bool {
+        match self.cfg.theme_mode {
+            ThemeMode::Auto => self.system_dark,
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        }
+    }
+
+    fn accent(&self) -> u32 {
+        let slot = self.cfg.selected_slot.min(self.cfg.cat_count - 1);
+        let st = &STYLES[self.cfg.cats[slot].style_idx % STYLES.len()];
+        if self.is_dark() {
+            st.dark_accent
+        } else {
+            st.accent
+        }
+    }
+
+    fn save(&self) {
+        let _ = save_config_to(&self.cfg_path, &self.cfg);
+    }
+
+    fn primary_taskbar(&self) -> Option<&TaskbarInfo> {
+        self.taskbars.first()
+    }
+
+    fn toggle_panel(&mut self) {
+        let Some(tb) = self.primary_taskbar().cloned() else { return };
+        let show = !self.panel.visible;
+        self.panel.set_visible(show, tb.bar_rect, tb.dpi, &self.renderer);
+        if show {
+            self.render_panel();
+        }
+        self.sync_overlays_visibility();
+    }
+
+    fn toggle_meeting(&mut self) {
+        self.sim.meeting_mode = !self.sim.meeting_mode;
+        if self.sim.meeting_mode {
+            self.sim.active_reminder = None;
+            self.bubble.hide();
+        }
+        self.sync_overlays_visibility();
+        self.render_panel();
+    }
+
+    fn sync_overlays_visibility(&mut self) {
+        let fullscreen = is_fullscreen_or_busy();
+        for (i, ov) in self.overlays.iter_mut().enumerate() {
+            if let Some(tb) = self.taskbars.get(i) {
+                let show = !self.sim.meeting_mode && !fullscreen && !tb.is_hidden_now;
+                ov.sync_rect(&self.renderer, tb.bar_rect, tb.dpi, show);
+            }
+        }
+    }
+
+    fn render_panel(&mut self) {
+        let fps = if self.sim.meeting_mode || self.cfg.is_static {
+            0
+        } else if self.cfg.eco_30fps {
+            30
+        } else {
+            self.measured_fps
+        };
+        let dark = self.is_dark();
+        let upd = self.upd_state.lock().map(|g| g.clone()).unwrap_or(UpdateState::Idle);
+        if matches!(upd, UpdateState::Error(_)) && self.panel.view_state == PanelState::Updating {
+            self.panel.view_state = PanelState::Error;
+        }
+        self.panel.render(
+            &self.renderer,
+            &self.cfg,
+            &self.sim,
+            self.cfg_loc,
+            &upd,
+            self.last_date,
+            fps,
+            dark,
+        );
+    }
+
+    fn refresh_taskbars(&mut self) {
+        let mut tbs = discover_taskbars_fast();
+        if let Ok(guard) = self.uia_gaps.lock() {
+            if let Some(ref exact_gaps) = *guard {
+                if let Some(first) = tbs.first_mut() {
+                    first.gaps = exact_gaps.clone();
+                }
+            }
+        }
+        if !tbs.is_empty() {
+            self.taskbars = tbs;
+            while self.overlays.len() < self.taskbars.len() {
+                let tb = &self.taskbars[self.overlays.len()];
+                if let Ok(ov) = TaskbarOverlay::new(&self.renderer, tb.bar_rect, tb.dpi, tb.hwnd) {
+                    self.overlays.push(ov);
+                } else {
+                    break;
+                }
+            }
+            if self.overlays.len() > self.taskbars.len() {
+                self.overlays.truncate(self.taskbars.len());
+            }
+            self.sim.set_gaps(self.taskbars[0].gaps.clone());
+            self.sync_overlays_visibility();
+        }
+    }
+
+    fn handle_panel_action(&mut self, act: PanelAction) {
+        let accent = self.accent();
+        let (y, mo, d, h, mi, _) = local_datetime();
+        match act {
+            PanelAction::None => {}
+            PanelAction::OpenCatsTab => {
+                self.panel.view_state = PanelState::Normal;
+                self.panel.tab = PanelTab::Cats;
+            }
+            PanelAction::ToggleTheme => {
+                self.cfg.theme_mode = if self.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
+                self.save();
+            }
+            PanelAction::CheckUpdate => {
+                self.panel.view_state = PanelState::Updating;
+                self.start_update_check();
+            }
+            PanelAction::Close => {
+                if let Some(tb) = self.primary_taskbar().cloned() {
+                    self.panel.set_visible(false, tb.bar_rect, tb.dpi, &self.renderer);
+                }
+                return;
+            }
+            PanelAction::SelectTab(tb) => self.panel.tab = tb,
+            PanelAction::SetCatCount(n) => {
+                self.cfg.cat_count = n.clamp(1, 3);
+                if self.cfg.selected_slot >= self.cfg.cat_count {
+                    self.cfg.selected_slot = 0;
+                }
+                self.save();
+            }
+            PanelAction::SelectSlot(i) => {
+                if i < self.cfg.cat_count {
+                    self.cfg.selected_slot = i;
+                    self.save();
+                }
+            }
+            PanelAction::SelectPalette(pi) => {
+                let s = self.cfg.selected_slot;
+                self.cfg.cats[s].pal_idx = pi;
+                self.sim.sync_cats_from_config(&self.cfg);
+                let cx = self.sim.cats[s].x;
+                self.sim.emit_burst(cx, sim::FOOT_Y - 22.0, sim::ParticleKind::Spark, 5, accent);
+                self.save();
+            }
+            PanelAction::SelectStyle(si) => {
+                let s = self.cfg.selected_slot;
+                self.cfg.cats[s].style_idx = si % STYLES.len();
+                self.cfg.cats[s].pal_idx = 0;
+                self.sim.sync_cats_from_config(&self.cfg);
+                self.sim.cats[s].trigger_jump(10.0);
+                let cx = self.sim.cats[s].x;
+                self.sim.emit_burst(cx, sim::FOOT_Y - 22.0, sim::ParticleKind::Spark, 6, accent);
+                self.save();
+            }
+            PanelAction::SetSpeed(sp) => {
+                self.cfg.speed = sp.clamp(0.5, 2.4);
+                self.save();
+            }
+            PanelAction::ResetSpeed => {
+                self.cfg.speed = 1.2;
+                self.save();
+            }
+            PanelAction::SetMouseMode(mm) => {
+                self.cfg.mouse_mode = mm;
+                self.save();
+            }
+            PanelAction::DropFish => self.sim.drop_toy(ToyKind::Fish, None, accent),
+            PanelAction::DropYarn => self.sim.drop_toy(ToyKind::Yarn, None, accent),
+            PanelAction::DropHoliday => {
+                let (_, hol) = resolve_season_mode(&self.cfg.season_mode, y, mo, d);
+                let kind = hol.map(|hh| holiday_meta(hh).item_kind).unwrap_or(ToyKind::Gift);
+                self.sim.drop_toy(kind, None, accent);
+            }
+            PanelAction::ToggleMeeting => self.toggle_meeting(),
+            PanelAction::ToggleCrossApps => { self.cfg.cross_apps = !self.cfg.cross_apps; self.save(); }
+            PanelAction::ToggleEco => { self.cfg.eco_30fps = !self.cfg.eco_30fps; self.save(); }
+            PanelAction::ToggleStatic => { self.cfg.is_static = !self.cfg.is_static; self.save(); }
+            PanelAction::ToggleCpu => { self.cfg.react_cpu = !self.cfg.react_cpu; self.save(); }
+            PanelAction::ToggleNight => { self.cfg.react_night = !self.cfg.react_night; self.save(); }
+            PanelAction::ToggleAutostart => {
+                let next = !self.cfg.autostart;
+                if autostart::set_autostart(next).is_ok() {
+                    self.cfg.autostart = next;
+                    self.save();
+                }
+            }
+            PanelAction::ToggleSeasonFx => {
+                self.cfg.season_fx = !self.cfg.season_fx;
+                if !self.cfg.season_fx {
+                    self.sim.weather.clear();
+                }
+                self.save();
+            }
+            PanelAction::CycleSeason => {
+                self.cfg.season_mode = cycle_season_mode(&self.cfg.season_mode).to_string();
+                self.sim.weather.clear();
+                self.save();
+            }
+            PanelAction::CdHoursDelta(delta) => {
+                let next = (self.cfg.countdown_hours as i32 + delta).clamp(0, 23) as u8;
+                self.cfg.countdown_hours = next;
+                if !self.sim.cd_running {
+                    self.sim.cd_sec = (self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60;
+                }
+                self.save();
+            }
+            PanelAction::CdMinsDelta(delta) => {
+                let next = (self.cfg.countdown_mins as i32 + delta).clamp(0, 59) as u8;
+                self.cfg.countdown_mins = next;
+                if !self.sim.cd_running {
+                    self.sim.cd_sec = (self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60;
+                }
+                self.save();
+            }
+            PanelAction::CdPreset(ph, pm) => {
+                self.sim.cd_running = false;
+                self.cfg.countdown_hours = ph;
+                self.cfg.countdown_mins = pm;
+                self.sim.cd_sec = (ph as u32) * 3600 + (pm as u32) * 60;
+                self.save();
+            }
+            PanelAction::CdToggle => {
+                if !self.sim.cd_running && self.sim.cd_sec == 0 {
+                    let cfg_s = (self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60;
+                    if cfg_s == 0 {
+                        self.cfg.countdown_mins = 1;
+                        self.sim.cd_sec = 60;
+                    } else {
+                        self.sim.cd_sec = cfg_s;
+                    }
+                }
+                self.sim.cd_running = !self.sim.cd_running;
+            }
+            PanelAction::CdReset => {
+                self.sim.cd_running = false;
+                self.sim.cd_sec = (self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60;
+            }
+            PanelAction::CdTest => {
+                let total = ((self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60).max(60);
+                self.sim.trigger_reminder("Đếm ngược (Thử)", format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)), "Đếm ngược", accent);
+                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
+            }
+            PanelAction::EyeToggle => self.sim.eye_running = !self.sim.eye_running,
+            PanelAction::EyeTest => {
+                self.sim.trigger_reminder("Nghỉ mắt 20-20-20", "Nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!", "20 phút", accent);
+                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
+            }
+            PanelAction::ToggleSound => { self.cfg.sound_on = !self.cfg.sound_on; self.save(); }
+            PanelAction::CycleSound => {
+                self.cfg.sound_type = self.cfg.sound_type.next();
+                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
+                self.save();
+            }
+            PanelAction::TestSound => play_alert(self.cfg.sound_type),
+            PanelAction::ToggleReminder(id) => {
+                if let Some(r) = self.cfg.reminders.iter_mut().find(|r| r.id == id) {
+                    r.on = !r.on;
+                    self.save();
+                }
+            }
+            PanelAction::DeleteReminder(id) => {
+                self.cfg.reminders.retain(|r| r.id != id);
+                self.save();
+            }
+            PanelAction::ToggleNewRepeat => {
+                self.panel.new_rem_repeat = match self.panel.new_rem_repeat {
+                    RepeatMode::Daily => RepeatMode::Once,
+                    RepeatMode::Once => RepeatMode::Daily,
+                };
+            }
+            PanelAction::AddReminder => {
+                let (time, text) = self.panel.read_reminder_inputs();
+                let id = self.cfg.next_rem_id;
+                self.cfg.next_rem_id += 1;
+                self.cfg.reminders.push(ReminderItem {
+                    id,
+                    time,
+                    text,
+                    repeat: self.panel.new_rem_repeat,
+                    on: true,
+                    fired_key: String::new(),
+                });
+                self.cfg.reminders.sort_by(|a, b| a.time.cmp(&b.time));
+                self.panel.clear_reminder_text();
+                self.save();
+            }
+            PanelAction::DemoReminder => {
+                let msg = self.cfg.reminders.iter().find(|r| r.on).map(|r| r.text.clone()).unwrap_or_else(|| "Uống 1 ly nước & giãn cơ!".to_string());
+                self.sim.trigger_reminder(format!("Nhắc việc · {h:02}:{mi:02}"), msg, "Thử ngay", accent);
+                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
+            }
+            PanelAction::BackToNormal => {
+                self.cfg.first_run = false;
+                self.panel.view_state = PanelState::Normal;
+                if let Ok(mut g) = self.upd_state.lock() {
+                    *g = UpdateState::Idle;
+                }
+                self.save();
+            }
+        }
+        self.render_panel();
+    }
+
+    fn start_update_check(&mut self) {
+        let url = self.cfg.update_manifest_url.trim().to_string();
+        if url.is_empty() {
+            if let Ok(mut g) = self.upd_state.lock() {
+                *g = UpdateState::UpToDate;
+            }
+            return;
+        }
+        let notify_hwnd_raw = self.overlays.first().map(|o| o.hwnd.0 as isize).unwrap_or(0);
+        updater::spawn_update_flow(
+            url,
+            APP_VERSION.to_string(),
+            Arc::clone(&self.upd_state),
+            notify_hwnd_raw,
+        );
+    }
+
+    fn on_one_second(&mut self) {
+        self.system_dark = system_prefers_dark();
+        let (y, mo, d, h, mi, _) = local_datetime();
+        self.last_date = (y, mo, d);
+        self.sim.night = h >= 22 || h < 6;
+        self.sim.cpu_high = self.cpu.sample_percent() >= 82.0;
+
+        let accent = self.accent();
+        if self.sim.tick_one_second(&mut self.cfg, y, mo, d, h, mi, accent) && self.cfg.sound_on {
+            play_alert(self.cfg.sound_type);
+        }
+        self.refresh_taskbars();
+        if self.panel.visible {
+            self.render_panel();
+        }
+    }
+
+    fn step_and_render(&mut self) {
+        let now = Instant::now();
+        let hz = self.primary_taskbar().map(|t| t.refresh_hz).unwrap_or(60).clamp(30, 240);
+        let min_frame = if self.cfg.eco_30fps {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_secs_f32(1.0 / hz as f32)
+        };
+        if now.duration_since(self.last_frame) < min_frame {
+            return;
+        }
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+
+        self.fps_frames += 1;
+        if now.duration_since(self.fps_last) >= Duration::from_millis(500) {
+            let secs = now.duration_since(self.fps_last).as_secs_f32().max(0.001);
+            self.measured_fps = (self.fps_frames as f32 / secs).round() as u32;
+            self.fps_frames = 0;
+            self.fps_last = now;
+        }
+
+        let dark = self.is_dark();
+        let accent = self.accent();
+        let (season, holiday) = resolve_season_mode(&self.cfg.season_mode, self.last_date.0, self.last_date.1, self.last_date.2);
+
+        let logical_w = self
+            .primary_taskbar()
+            .map(|tb| (tb.bar_rect.right - tb.bar_rect.left) as f32 / ((tb.dpi.max(96) as f32) / 96.0))
+            .unwrap_or(1200.0);
+
+        if !self.sim.meeting_mode && !is_fullscreen_or_busy() {
+            if let Some(tb) = self.primary_taskbar() {
+                if !tb.is_hidden_now {
+                    self.sim.update(&self.cfg, logical_w, dt, self.last_date.0, self.last_date.1, self.last_date.2, accent);
+                }
+            }
+            for ov in &self.overlays {
+                if ov.is_buried_under_owner() {
+                    ov.ensure_topmost();
+                }
+                ov.render(&self.renderer, &self.sim, self.cfg.cat_count, self.cfg.season_fx, season, holiday, dark);
+            }
+            if let (Some(rem), Some(tb)) = (self.sim.active_reminder.clone(), self.primary_taskbar().cloned()) {
+                self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[0].x, tb.dpi, &rem, dark, accent);
+            } else {
+                self.bubble.hide();
+            }
+        } else {
+            self.bubble.hide();
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let hit = APP.with(|cell| {
+                let b = cell.borrow();
+                let Some(app) = b.as_ref() else { return false };
+                if app.cfg.mouse_mode == MouseMode::Through || app.sim.meeting_mode {
+                    return false;
+                }
+                if let Some(ov) = app.overlays.iter().find(|o| o.hwnd == hwnd) {
+                    let lx = (x - ov.x) as f32 / ov.scale;
+                    let ly = (y - ov.y) as f32 / ov.scale;
+                    if ly < 22.0 {
+                        return false;
+                    }
+                    let count = app.cfg.cat_count.clamp(1, 3);
+                    for i in 0..count {
+                        if (lx - app.sim.cats[i].x).abs() <= 26.0 {
+                            return true;
+                        }
+                    }
+                    if let Some(ref toy) = app.sim.toy {
+                        if (lx - toy.x).abs() <= 16.0 && (ly - toy.y).abs() <= 16.0 {
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            LRESULT(if hit { HTCLIENT as isize } else { HTTRANSPARENT as isize })
+        }
+        WM_LBUTTONDOWN => {
+            let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
+                    let accent = app.accent();
+                    let count = app.cfg.cat_count;
+                    app.sim.pet_cat_at(lx_raw / scale, count, accent);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
+                    let accent = app.accent();
+                    let kind = if app.sim.rng.next_f32() < 0.5 { ToyKind::Fish } else { ToyKind::Yarn };
+                    app.sim.drop_toy(kind, Some(lx_raw / scale), accent);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.toggle_panel();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_MEETING {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.toggle_meeting();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_ONE_SEC {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.on_one_second();
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_TRAYICON => {
+            let ev = (lparam.0 & 0xffff) as u32;
+            if ev == WM_LBUTTONUP {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.toggle_panel();
+                    }
+                });
+            } else if ev == WM_RBUTTONUP {
+                let cmd = APP.with(|cell| {
+                    cell.borrow().as_ref().map(|a| a.tray.show_context_menu(a.sim.meeting_mode)).unwrap_or(0)
+                });
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        let accent = app.accent();
+                        match cmd {
+                            MENU_OPEN_PANEL => app.toggle_panel(),
+                            MENU_DROP_FISH => app.sim.drop_toy(ToyKind::Fish, None, accent),
+                            MENU_DROP_YARN => app.sim.drop_toy(ToyKind::Yarn, None, accent),
+                            MENU_MEETING => app.toggle_meeting(),
+                            MENU_CHECK_UPDATE => {
+                                if let Some(tb) = app.primary_taskbar().cloned() {
+                                    app.panel.set_visible(true, tb.bar_rect, tb.dpi, &app.renderer);
+                                }
+                                app.handle_panel_action(PanelAction::CheckUpdate);
+                            }
+                            MENU_QUIT => {
+                                app.save();
+                                app.quit = true;
+                                PostQuitMessage(0);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_RESTART => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.save();
+                    app.quit = true;
+                }
+            });
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xffff) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let lx = x / app.panel.scale;
+                    let ly = y / app.panel.scale;
+                    let act = app.panel.hit_test(lx, ly);
+                    if matches!(act, PanelAction::SetSpeed(_)) {
+                        app.panel.drag_speed = true;
+                        let sp = app.panel.speed_from_x(lx);
+                        app.handle_panel_action(PanelAction::SetSpeed(sp));
+                    } else if !matches!(act, PanelAction::None) {
+                        app.handle_panel_action(act);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    if app.panel.drag_speed {
+                        let x = (lparam.0 & 0xffff) as i16 as f32;
+                        let sp = app.panel.speed_from_x(x / app.panel.scale);
+                        app.handle_panel_action(PanelAction::SetSpeed(sp));
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.panel.drag_speed = false;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.render_panel();
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn bubble_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xffff) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    let act = app.bubble.hit_test(x / app.bubble.scale, y / app.bubble.scale);
+                    match act {
+                        BubbleAction::Done => {
+                            app.sim.active_reminder = None;
+                            app.bubble.hide();
+                        }
+                        BubbleAction::Snooze => {
+                            let (_, _, _, h, mi, _) = local_datetime();
+                            let accent = app.accent();
+                            app.sim.snooze_active_reminder(&mut app.cfg, &format!("{h:02}:{mi:02}"), accent);
+                            app.save();
+                            app.bubble.hide();
+                        }
+                        BubbleAction::None => {}
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn register_classes() {
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        for (name, proc_fn) in [
+            (w!("TaskbarCatOverlay"), Some(overlay_wndproc as _)),
+            (w!("TaskbarCatPanel"), Some(panel_wndproc as _)),
+            (w!("TaskbarCatBubble"), Some(bubble_wndproc as _)),
+        ] {
+            let wc = WNDCLASSW {
+                lpfnWndProc: proc_fn,
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        }
+    }
+}
+
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _mutex = CreateMutexW(None, true, w!("Local\\TaskbarCat_SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    register_classes();
+
+    let (cfg_path, cfg_loc) = resolve_config_path();
+    let mut cfg = load_config_from(&cfg_path);
+    cfg.autostart = autostart::is_autostart_enabled();
+    let Ok(renderer) = D2DRenderer::new() else {
+        unsafe { CoUninitialize() };
+        return;
+    };
+
+    let taskbars = discover_taskbars_fast();
+    let first_tb = taskbars.first().cloned().unwrap_or(TaskbarInfo {
+        hwnd: HWND::default(),
+        bar_rect: windows::Win32::Foundation::RECT { left: 0, top: 1032, right: 1920, bottom: 1080 },
+        monitor_rect: windows::Win32::Foundation::RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        dpi: 96,
+        refresh_hz: 60,
+        is_autohide: false,
+        is_hidden_now: false,
+        gaps: vec![sim::Gap { x1: 160.0, x2: 760.0 }],
+    });
+    let uia_gaps = start_uia_gap_worker(first_tb.hwnd.0 as isize);
+
+    let mut overlays = Vec::new();
+    for tb in &taskbars {
+        if let Ok(ov) = TaskbarOverlay::new(&renderer, tb.bar_rect, tb.dpi, tb.hwnd) {
+            overlays.push(ov);
+        }
+    }
+    if overlays.is_empty() {
+        if let Ok(ov) = TaskbarOverlay::new(&renderer, first_tb.bar_rect, first_tb.dpi, first_tb.hwnd) {
+            overlays.push(ov);
+        }
+    }
+
+    let host_hwnd = overlays.first().map(|o| o.hwnd).unwrap_or_default();
+    let Ok(mut panel) = ControlPanel::new(&renderer, first_tb.dpi) else {
+        unsafe { CoUninitialize() };
+        return;
+    };
+    if cfg.first_run {
+        panel.view_state = PanelState::Empty;
+    }
+    let Ok(bubble) = ReminderBubble::new(&renderer, first_tb.dpi) else {
+        unsafe { CoUninitialize() };
+        return;
+    };
+    let tray = TrayIcon::new(host_hwnd);
+
+    let (y, mo, d, h, _, _) = local_datetime();
+    let mut sim = Simulation::new(&cfg, (y as u64) * 10000 + (mo as u64) * 100 + d as u64 + 1337);
+    sim.night = h >= 22 || h < 6;
+    sim.set_gaps(first_tb.gaps.clone());
+
+    unsafe {
+        let _ = RegisterHotKey(host_hwnd, HOTKEY_MEETING, MOD_CONTROL | MOD_ALT, b'M' as u32);
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(host_hwnd, TIMER_ONE_SEC, 1000, None);
+    }
+
+    let app = AppState {
+        cfg_path,
+        cfg_loc,
+        cfg,
+        sim,
+        renderer,
+        overlays,
+        taskbars,
+        uia_gaps,
+        panel,
+        bubble,
+        tray,
+        cpu: CpuMonitor::new(),
+        upd_state: Arc::new(Mutex::new(UpdateState::Idle)),
+        system_dark: system_prefers_dark(),
+        fps_frames: 0,
+        fps_last: Instant::now(),
+        measured_fps: 60,
+        last_frame: Instant::now(),
+        quit: false,
+        last_date: (y, mo, d),
+    };
+    APP.with(|cell| {
+        *cell.borrow_mut() = Some(app);
+        // Render Frame 1 immediately so cats + snow + ground show up on launch.
+        if let Some(a) = cell.borrow_mut().as_mut() {
+            let dark = a.is_dark();
+            let (season, holiday) = resolve_season_mode(&a.cfg.season_mode, a.last_date.0, a.last_date.1, a.last_date.2);
+            for ov in &a.overlays {
+                ov.render(&a.renderer, &a.sim, a.cfg.cat_count, a.cfg.season_fx, season, holiday, dark);
+                ov.ensure_topmost();
+            }
+        }
+    });
+
+    let mut msg = MSG::default();
+    loop {
+        unsafe {
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        if let Some(ov) = app.overlays.first() {
+                            let lx = (pt.x - ov.x) as f32 / ov.scale;
+                            let ly = (pt.y - ov.y) as f32 / ov.scale;
+                            app.sim.mouse_in = ly >= 0.0 && ly <= sim::CANVAS_H && lx >= 0.0 && lx <= (ov.width_px as f32 / ov.scale);
+                            app.sim.mouse_x = lx;
+                            app.sim.mouse_y = ly;
+                        }
+                    }
+                });
+            }
+        }
+
+        let should_quit = APP.with(|cell| {
+            let mut b = cell.borrow_mut();
+            let Some(app) = b.as_mut() else { return true };
+            if app.quit {
+                return true;
+            }
+            app.step_and_render();
+            false
+        });
+        if should_quit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+
+    unsafe {
+        let _ = UnregisterHotKey(host_hwnd, HOTKEY_MEETING);
+        CoUninitialize();
+    }
+}

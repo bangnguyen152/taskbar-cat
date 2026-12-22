@@ -1,0 +1,343 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateManifest {
+    pub version: String,
+    pub download_url: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Downloading(u8),
+    Ready(String),
+    Error(String),
+}
+
+pub fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split(['.', '-', '+']);
+    let maj = parts.next()?.parse().ok()?;
+    let min = parts.next().unwrap_or("0").parse().ok()?;
+    let pat = parts.next().unwrap_or("0").parse().ok()?;
+    Some((maj, min, pat))
+}
+
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver(current), parse_semver(candidate)) {
+        (Some(c), Some(n)) => n > c,
+        _ => false,
+    }
+}
+
+pub fn validate_https_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") {
+        return Err("Chỉ cho phép tải cập nhật qua kết nối HTTPS bảo mật.".to_string());
+    }
+    if trimmed.len() <= 10 || trimmed.contains(' ') {
+        return Err("URL cập nhật không hợp lệ.".to_string());
+    }
+    Ok(())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Mã băm SHA-256 trong manifest không hợp lệ.".to_string());
+    }
+    let actual = sha256_hex(bytes);
+    if actual != expected {
+        return Err(format!("Mã băm SHA-256 không khớp (nhận {}…)", &actual[..8]));
+    }
+    Ok(())
+}
+
+pub fn atomic_replace_with_rollback(target_exe: &Path, new_bytes: &[u8]) -> Result<(), String> {
+    let dir = target_exe
+        .parent()
+        .ok_or_else(|| "Đường dẫn tệp đích không hợp lệ.".to_string())?;
+    let file_name = target_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("taskbar-cat.exe");
+    let new_path = dir.join(format!("{file_name}.new"));
+    let bak_path = dir.join(format!("{file_name}.bak"));
+
+    fs::write(&new_path, new_bytes).map_err(|e| format!("Không thể ghi file tạm: {e}"))?;
+    let had_old = target_exe.exists();
+    if had_old {
+        let _ = fs::remove_file(&bak_path);
+        fs::rename(target_exe, &bak_path).map_err(|e| {
+            let _ = fs::remove_file(&new_path);
+            format!("Không thể sao lưu bản cũ: {e}")
+        })?;
+    }
+    if let Err(e) = fs::rename(&new_path, target_exe) {
+        if had_old && bak_path.exists() {
+            let _ = fs::rename(&bak_path, target_exe);
+        }
+        let _ = fs::remove_file(&new_path);
+        return Err(format!("Hoán đổi thất bại, đã hoàn tác bản cũ: {e}"));
+    }
+    Ok(())
+}
+
+use std::sync::{Arc, Mutex};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const WM_UPDATE_RESTART: u32 = WM_APP + 20;
+
+#[cfg(windows)]
+pub fn spawn_update_flow(
+    manifest_url: String,
+    current_version: String,
+    shared: Arc<Mutex<UpdateState>>,
+    notify_hwnd_raw: isize,
+) {
+    std::thread::spawn(move || {
+        let set = |st: UpdateState| {
+            if let Ok(mut g) = shared.lock() {
+                *g = st;
+            }
+        };
+        set(UpdateState::Checking);
+        let bytes = match fetch_https_bytes(&manifest_url) {
+            Ok(b) => b,
+            Err(e) => {
+                set(UpdateState::Error(e));
+                return;
+            }
+        };
+        let manifest: UpdateManifest = match serde_json::from_slice(&bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                set(UpdateState::Error(format!("Manifest không hợp lệ: {e}")));
+                return;
+            }
+        };
+        if !is_newer_version(&current_version, &manifest.version) {
+            set(UpdateState::UpToDate);
+            return;
+        }
+        if let Err(e) = validate_https_url(&manifest.download_url) {
+            set(UpdateState::Error(e));
+            return;
+        }
+        set(UpdateState::Downloading(35));
+        let exe_bytes = match fetch_https_bytes(&manifest.download_url) {
+            Ok(b) => b,
+            Err(e) => {
+                set(UpdateState::Error(e));
+                return;
+            }
+        };
+        set(UpdateState::Downloading(75));
+        if let Err(e) = verify_sha256(&exe_bytes, &manifest.sha256) {
+            set(UpdateState::Error(e));
+            return;
+        }
+        set(UpdateState::Downloading(92));
+        let Ok(cur_exe) = std::env::current_exe() else {
+            set(UpdateState::Error("Không xác định được đường dẫn .exe hiện tại.".to_string()));
+            return;
+        };
+        if let Err(e) = atomic_replace_with_rollback(&cur_exe, &exe_bytes) {
+            set(UpdateState::Error(e));
+            return;
+        }
+        set(UpdateState::Ready(manifest.version));
+        let _ = std::process::Command::new(&cur_exe).spawn();
+        if notify_hwnd_raw != 0 {
+            unsafe {
+                let hwnd = windows::Win32::Foundation::HWND(notify_hwnd_raw as *mut core::ffi::c_void);
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_UPDATE_RESTART,
+                    windows::Win32::Foundation::WPARAM(0),
+                    windows::Win32::Foundation::LPARAM(0),
+                );
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    validate_https_url(url)?;
+    let rest = &url["https://".len()..];
+    let (host_port, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match host_port.find(':') {
+        Some(i) => (
+            &host_port[..i],
+            host_port[i + 1..].parse::<u16>().map_err(|_| "Cổng HTTPS không hợp lệ.")?,
+        ),
+        None => (host_port, 443u16),
+    };
+
+    let to_w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let agent = to_w("TaskbarCat/1.0");
+    let whost = to_w(host);
+    let wpath = to_w(path);
+    let verb = to_w("GET");
+
+    unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("Không khởi tạo được WinHTTP.".to_string());
+        }
+        let conn = WinHttpConnect(session, PCWSTR(whost.as_ptr()), port, 0);
+        if conn.is_null() {
+            let _ = WinHttpCloseHandle(session);
+            return Err("Không kết nối được máy chủ cập nhật.".to_string());
+        }
+        let req = WinHttpOpenRequest(
+            conn,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(wpath.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            let _ = WinHttpCloseHandle(conn);
+            let _ = WinHttpCloseHandle(session);
+            return Err("Không tạo được yêu cầu HTTPS.".to_string());
+        }
+        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+            && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
+        let mut out = Vec::new();
+        let mut err = None;
+        if !ok {
+            err = Some("Không thể tải dữ liệu cập nhật (HTTPS).".to_string());
+        } else {
+            let mut status = 0u32;
+            let mut slen = std::mem::size_of::<u32>() as u32;
+            let qok = WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status as *mut u32 as *mut _),
+                &mut slen,
+                std::ptr::null_mut(),
+            )
+            .is_ok();
+            if qok && status != 200 {
+                err = Some(format!("Máy chủ cập nhật trả về HTTP {status}."));
+            }
+        }
+        if err.is_none() {
+            loop {
+                let mut avail = 0u32;
+                if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
+                    err = Some("Lỗi đọc luồng dữ liệu HTTPS.".to_string());
+                    break;
+                }
+                if avail == 0 {
+                    break;
+                }
+                let mut buf = vec![0u8; avail as usize];
+                let mut read = 0u32;
+                if WinHttpReadData(req, buf.as_mut_ptr() as *mut _, avail, &mut read).is_err() {
+                    err = Some("Lỗi đọc gói dữ liệu HTTPS.".to_string());
+                    break;
+                }
+                buf.truncate(read as usize);
+                out.extend_from_slice(&buf);
+                if out.len() > 32 * 1024 * 1024 {
+                    err = Some("Tệp cập nhật vượt quá giới hạn an toàn (32 MB).".to_string());
+                    break;
+                }
+            }
+        }
+        let _ = WinHttpCloseHandle(req);
+        let _ = WinHttpCloseHandle(conn);
+        let _ = WinHttpCloseHandle(session);
+        if let Some(e) = err {
+            Err(e)
+        } else {
+            Ok(out)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer_version("1.0.0", "1.0.1"));
+        assert!(is_newer_version("v1.0.0", "v1.1.0"));
+        assert!(!is_newer_version("1.2.0", "1.1.9"));
+        assert!(!is_newer_version("1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn rejects_non_https_urls() {
+        assert!(validate_https_url("http://example.com/app.exe").is_err());
+        assert!(validate_https_url("file:///c:/app.exe").is_err());
+        assert!(validate_https_url("https://github.com/user/taskbar-cat/releases/latest/download/manifest.json").is_ok());
+    }
+
+    #[test]
+    fn sha256_verify_and_reject_tampered() {
+        let data = b"taskbar-cat-binary-v1.1.0";
+        let good = sha256_hex(data);
+        assert!(verify_sha256(data, &good).is_ok());
+        assert!(verify_sha256(b"tampered!", &good).is_err());
+        assert!(verify_sha256(data, "not-a-hash").is_err());
+    }
+
+    #[test]
+    fn atomic_replace_swaps_and_preserves_backup() {
+        let dir = std::env::temp_dir().join("taskbar_cat_upd_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("taskbar-cat.exe");
+        fs::write(&target, b"old-version").unwrap();
+
+        atomic_replace_with_rollback(&target, b"new-version").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-version");
+        assert_eq!(fs::read(dir.join("taskbar-cat.exe.bak")).unwrap(), b"old-version");
+        assert!(!dir.join("taskbar-cat.exe.new").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

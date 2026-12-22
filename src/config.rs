@@ -1,0 +1,327 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Default for ThemeMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MouseMode {
+    Normal,
+    Chase,
+    Avoid,
+    Through,
+}
+
+impl Default for MouseMode {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SoundType {
+    Chime,
+    Meow,
+    Bell,
+}
+
+impl Default for SoundType {
+    fn default() -> Self {
+        Self::Chime
+    }
+}
+
+impl SoundType {
+    pub fn label(self) -> &'static str {
+        match self {
+            SoundType::Chime => "Chuông nhẹ",
+            SoundType::Meow => "Tiếng mèo meo~",
+            SoundType::Bell => "Chuông báo thức",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            SoundType::Chime => SoundType::Meow,
+            SoundType::Meow => SoundType::Bell,
+            SoundType::Bell => SoundType::Chime,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepeatMode {
+    Daily,
+    Once,
+}
+
+impl Default for RepeatMode {
+    fn default() -> Self {
+        Self::Daily
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatSlotConfig {
+    pub style_idx: usize,
+    pub pal_idx: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReminderItem {
+    pub id: u32,
+    pub time: String,
+    pub text: String,
+    pub repeat: RepeatMode,
+    pub on: bool,
+    #[serde(default)]
+    pub fired_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLocation {
+    Portable,
+    AppDataFallback,
+}
+
+impl ConfigLocation {
+    pub fn footer_label(self) -> &'static str {
+        match self {
+            ConfigLocation::Portable => "Portable · cạnh file .exe",
+            ConfigLocation::AppDataFallback => "Dự phòng · %AppData%\\TaskbarCat",
+        }
+    }
+}
+
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/bangnguyen152/taskbar-cat/releases/latest/download/manifest.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub theme_mode: ThemeMode,
+    pub cat_count: usize,
+    pub selected_slot: usize,
+    pub cats: [CatSlotConfig; 3],
+    pub speed: f32,
+    pub mouse_mode: MouseMode,
+    pub cross_apps: bool,
+    pub eco_30fps: bool,
+    pub is_static: bool,
+    pub react_cpu: bool,
+    pub react_night: bool,
+    pub season_fx: bool,
+    pub season_mode: String,
+    pub autostart: bool,
+    pub sound_on: bool,
+    pub sound_type: SoundType,
+    pub countdown_hours: u8,
+    pub countdown_mins: u8,
+    pub reminders: Vec<ReminderItem>,
+    pub next_rem_id: u32,
+    pub first_run: bool,
+    pub update_manifest_url: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            theme_mode: ThemeMode::Auto,
+            cat_count: 1,
+            selected_slot: 0,
+            cats: [
+                CatSlotConfig { style_idx: 1, pal_idx: 0 }, // Fluent
+                CatSlotConfig { style_idx: 2, pal_idx: 0 }, // Chibi
+                CatSlotConfig { style_idx: 0, pal_idx: 0 }, // Pixel
+            ],
+            speed: 1.15,
+            mouse_mode: MouseMode::Normal,
+            cross_apps: true,
+            eco_30fps: false,
+            is_static: false,
+            react_cpu: true,
+            react_night: true,
+            season_fx: true,
+            season_mode: "auto".to_string(),
+            autostart: false,
+            sound_on: true,
+            sound_type: SoundType::Chime,
+            countdown_hours: 0,
+            countdown_mins: 15,
+            reminders: vec![
+                ReminderItem {
+                    id: 1,
+                    time: "09:30".to_string(),
+                    text: "Uống 1 ly nước".to_string(),
+                    repeat: RepeatMode::Daily,
+                    on: true,
+                    fired_key: String::new(),
+                },
+                ReminderItem {
+                    id: 2,
+                    time: "14:00".to_string(),
+                    text: "Đứng dậy giãn cơ 2 phút".to_string(),
+                    repeat: RepeatMode::Daily,
+                    on: true,
+                    fired_key: String::new(),
+                },
+                ReminderItem {
+                    id: 3,
+                    time: "16:00".to_string(),
+                    text: "Kiểm tra tiến độ".to_string(),
+                    repeat: RepeatMode::Once,
+                    on: true,
+                    fired_key: String::new(),
+                },
+            ],
+            next_rem_id: 4,
+            first_run: false,
+            update_manifest_url: DEFAULT_MANIFEST_URL.to_string(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn sanitize(&mut self) {
+        self.cat_count = self.cat_count.clamp(1, 3);
+        if self.selected_slot >= self.cat_count {
+            self.selected_slot = 0;
+        }
+        for c in &mut self.cats {
+            c.style_idx %= crate::styles::STYLES.len();
+            c.pal_idx %= crate::styles::STYLES[c.style_idx].pals.len();
+        }
+        self.speed = self.speed.clamp(0.5, 2.4);
+        self.countdown_hours = self.countdown_hours.min(23);
+        self.countdown_mins = self.countdown_mins.min(59);
+        if self.season_mode.is_empty() {
+            self.season_mode = "auto".to_string();
+        }
+        if self.next_rem_id == 0 {
+            self.next_rem_id = self.reminders.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        }
+        if self.update_manifest_url.trim().is_empty() {
+            self.update_manifest_url = DEFAULT_MANIFEST_URL.to_string();
+        }
+    }
+}
+
+fn dir_is_writable(dir: &Path) -> bool {
+    let probe = dir.join(".taskbar_cat_write_probe");
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn resolve_config_path_with(exe_dir: &Path, appdata_dir: &Path) -> (PathBuf, ConfigLocation) {
+    if dir_is_writable(exe_dir) {
+        (exe_dir.join("config.json"), ConfigLocation::Portable)
+    } else {
+        let target_dir = appdata_dir.join("TaskbarCat");
+        let _ = fs::create_dir_all(&target_dir);
+        (target_dir.join("config.json"), ConfigLocation::AppDataFallback)
+    }
+}
+
+pub fn resolve_config_path() -> (PathBuf, ConfigLocation) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let appdata = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exe_dir.clone());
+    resolve_config_path_with(&exe_dir, &appdata)
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppConfig::default();
+    };
+    let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_default();
+    cfg.sanitize();
+    cfg
+}
+
+pub fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes())?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_and_sanitize() {
+        let mut cfg = AppConfig::default();
+        cfg.cat_count = 9;
+        cfg.speed = 9.0;
+        cfg.countdown_hours = 40;
+        cfg.countdown_mins = 99;
+        cfg.cats[0].style_idx = 100;
+        cfg.sanitize();
+        assert_eq!(cfg.cat_count, 3);
+        assert!((cfg.speed - 2.4).abs() < 1e-4);
+        assert_eq!(cfg.countdown_hours, 23);
+        assert_eq!(cfg.countdown_mins, 59);
+        assert!(cfg.cats[0].style_idx < crate::styles::STYLES.len());
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.cat_count, 3);
+        assert_eq!(parsed.reminders.len(), 3);
+    }
+
+    #[test]
+    fn invalid_json_falls_back_to_default() {
+        let dir = std::env::temp_dir().join("taskbar_cat_cfg_test_invalid");
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("config.json");
+        fs::write(&p, b"{not valid json!!!").unwrap();
+        let loaded = load_config_from(&p);
+        assert_eq!(loaded.cat_count, 1);
+        assert_eq!(loaded.countdown_mins, 15);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_path_uses_writable_exe_dir() {
+        let exe_dir = std::env::temp_dir().join("taskbar_cat_cfg_test_portable");
+        let appdata_dir = std::env::temp_dir().join("taskbar_cat_cfg_test_appdata");
+        let _ = fs::create_dir_all(&exe_dir);
+        let (path, loc) = resolve_config_path_with(&exe_dir, &appdata_dir);
+        assert_eq!(loc, ConfigLocation::Portable);
+        assert_eq!(path, exe_dir.join("config.json"));
+        let _ = fs::remove_dir_all(&exe_dir);
+        let _ = fs::remove_dir_all(&appdata_dir);
+    }
+}
