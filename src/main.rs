@@ -51,7 +51,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_ESCAPE,
+    GetFocus, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
+    VK_ESCAPE,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -89,6 +90,10 @@ struct AppState {
     sec_ticks: u32,
     overlay_dirty: bool,
     panel_closed_at: Instant,
+    hover_suppress_until: Instant,
+    house_hover_timer: f32,
+    panel_leave_timer: f32,
+    cursor_pt: windows::Win32::Foundation::POINT,
     relaunch_exe: Option<PathBuf>,
     house_drag_down: bool,
     house_drag_moved: bool,
@@ -133,17 +138,32 @@ impl AppState {
         self.toggle_panel_at(None);
     }
 
-    fn toggle_panel_at(&mut self, anchor_x: Option<f32>) {
+    fn open_panel_at(&mut self, anchor_x: Option<f32>, activate: bool) {
         let Some(tb) = self.primary_taskbar().cloned() else { return };
-        let show = !self.panel.visible;
-        self.panel.set_visible(show, tb.bar_rect, tb.dpi, &self.renderer, anchor_x);
-        if show {
-            self.render_panel();
-        } else {
-            self.panel_closed_at = Instant::now();
-        }
+        self.panel.begin_open(tb.bar_rect, tb.dpi, &self.renderer, anchor_x, activate);
+        self.panel_leave_timer = 0.0;
+        self.render_panel();
         self.overlay_dirty = true;
         self.sync_overlays_visibility();
+    }
+
+    fn close_panel_smooth(&mut self, suppress_hover_ms: u64) {
+        if self.panel.is_open_or_opening() {
+            self.panel.begin_close();
+            self.panel_closed_at = Instant::now();
+            if suppress_hover_ms > 0 {
+                self.hover_suppress_until = Instant::now() + Duration::from_millis(suppress_hover_ms);
+            }
+            self.overlay_dirty = true;
+        }
+    }
+
+    fn toggle_panel_at(&mut self, anchor_x: Option<f32>) {
+        if self.panel.is_open_or_opening() {
+            self.close_panel_smooth(500);
+        } else {
+            self.open_panel_at(anchor_x, true);
+        }
     }
 
     fn toggle_meeting(&mut self) {
@@ -250,9 +270,7 @@ impl AppState {
                 self.start_update_check();
             }
             PanelAction::Close => {
-                if let Some(tb) = self.primary_taskbar().cloned() {
-                    self.panel.set_visible(false, tb.bar_rect, tb.dpi, &self.renderer, None);
-                }
+                self.close_panel_smooth(600);
                 return;
             }
             PanelAction::SelectTab(tb) => self.panel.tab = tb,
@@ -480,13 +498,16 @@ impl AppState {
 
     fn frame_interval(&self) -> Duration {
         let hz = self.primary_taskbar().map(|t| t.refresh_hz).unwrap_or(60);
+        if self.panel.is_transitioning() {
+            return Duration::from_secs_f32(1.0 / hz.clamp(60, 240) as f32);
+        }
         let static_idle = self.cfg.is_static
             && !self.overlay_dirty
             && self.sim.toy.is_none()
             && self.sim.particles.is_empty()
             && self.sim.popups.is_empty()
             && !self.sim.cats.iter().any(|c| c.is_jumping);
-        let target_fps = if static_idle && !self.panel.is_animating() {
+        let target_fps = if static_idle {
             2
         } else if self.cfg.eco_30fps {
             30
@@ -494,6 +515,70 @@ impl AppState {
             hz.clamp(30, 60)
         };
         Duration::from_secs_f32(1.0 / target_fps as f32)
+    }
+
+    fn update_panel_hover(&mut self, dt: f32) {
+        let Some(ov) = self.overlays.first() else { return };
+        let Some(tb) = self.primary_taskbar().cloned() else { return };
+        let logical_w = (ov.width_px as f32) / ov.scale;
+        let lx = (self.cursor_pt.x - ov.x) as f32 / ov.scale;
+        let ly = (self.cursor_pt.y - ov.y) as f32 / ov.scale;
+        let hx = self.sim.house_x(logical_w, self.cfg.house_x);
+        let over_house = !self.sim.meeting_mode
+            && !self.house_drag_down
+            && !self.house_drag_moved
+            && self.sim.is_house_hit(logical_w, self.cfg.house_x, lx, ly);
+
+        if over_house && Instant::now() >= self.hover_suppress_until {
+            self.panel_leave_timer = 0.0;
+            if !self.panel.is_open_or_opening() {
+                self.house_hover_timer += dt;
+                if self.house_hover_timer >= 0.08 {
+                    self.house_hover_timer = 0.0;
+                    self.open_panel_at(Some(hx), false);
+                }
+            }
+            return;
+        }
+
+        self.house_hover_timer = 0.0;
+        if !self.panel.is_open_or_opening() {
+            self.panel_leave_timer = 0.0;
+            return;
+        }
+
+        let wp = (panel::PANEL_W * self.panel.scale).round() as i32;
+        let hp = (panel::PANEL_H * self.panel.scale).round() as i32;
+        let pad = (14.0 * self.panel.scale).round() as i32;
+        let px = self.cursor_pt.x;
+        let py = self.cursor_pt.y;
+        let in_panel = px >= self.panel.x - pad
+            && px <= self.panel.x + wp + pad
+            && py >= self.panel.y - pad
+            && py <= self.panel.y + hp + pad + 8;
+
+        let hx_px = ov.x + (hx * ov.scale).round() as i32;
+        let bridge_half = (44.0 * ov.scale).round() as i32;
+        let in_bridge = px >= hx_px - bridge_half
+            && px <= hx_px + bridge_half
+            && py >= self.panel.y + hp - 4
+            && py <= tb.bar_rect.bottom;
+
+        let focused = unsafe { GetFocus() };
+        let editing_or_busy = self.panel.drag_speed
+            || self.panel.view_state == PanelState::Updating
+            || focused == self.panel.edit_time
+            || focused == self.panel.edit_text;
+
+        if in_panel || in_bridge || over_house || editing_or_busy {
+            self.panel_leave_timer = 0.0;
+        } else {
+            self.panel_leave_timer += dt;
+            if self.panel_leave_timer >= 0.28 {
+                self.panel_leave_timer = 0.0;
+                self.close_panel_smooth(0);
+            }
+        }
     }
 
     fn step_and_render(&mut self) {
@@ -513,6 +598,7 @@ impl AppState {
             self.fps_last = now;
         }
 
+        self.update_panel_hover(dt);
         if self.panel.visible && self.panel.step_animation(dt, !self.cfg.is_static) {
             self.render_panel();
         }
@@ -863,12 +949,8 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             let is_child = other == app.panel.hwnd
                                 || other == app.panel.edit_time
                                 || other == app.panel.edit_text;
-                            if !is_child && app.panel.visible {
-                                if let Some(tb) = app.primary_taskbar().cloned() {
-                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer, None);
-                                }
-                                app.panel_closed_at = Instant::now();
-                                app.overlay_dirty = true;
+                            if !is_child && app.panel.is_open_or_opening() {
+                                app.close_panel_smooth(0);
                             }
                         }
                     }
@@ -881,12 +963,8 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 APP.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
-                            if app.panel.visible {
-                                if let Some(tb) = app.primary_taskbar().cloned() {
-                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer, None);
-                                }
-                                app.panel_closed_at = Instant::now();
-                                app.overlay_dirty = true;
+                            if app.panel.is_open_or_opening() {
+                                app.close_panel_smooth(500);
                             }
                         }
                     }
@@ -1167,6 +1245,10 @@ fn main() {
         sec_ticks: 0,
         overlay_dirty: true,
         panel_closed_at: Instant::now() - Duration::from_secs(10),
+        hover_suppress_until: Instant::now() - Duration::from_secs(10),
+        house_hover_timer: 0.0,
+        panel_leave_timer: 0.0,
+        cursor_pt: windows::Win32::Foundation::POINT::default(),
         relaunch_exe: None,
         house_drag_down: false,
         house_drag_moved: false,
@@ -1214,6 +1296,7 @@ fn main() {
                 APP.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
+                            app.cursor_pt = pt;
                             if let Some(ov) = app.overlays.first() {
                                 let lx = (pt.x - ov.x) as f32 / ov.scale;
                                 let ly = (pt.y - ov.y) as f32 / ov.scale;

@@ -30,9 +30,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetWindowTextW, SendMessageW, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNA, WS_BORDER, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WM_SETFONT,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL,
+    HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WM_SETFONT,
 };
 
 pub const PANEL_W: f32 = 496.0;
@@ -164,6 +165,9 @@ pub struct ControlPanel {
     pub y: i32,
     pub scale: f32,
     pub visible: bool,
+    pub anim_open: f32,
+    pub anim_target: f32,
+    anim_vel: f32,
     pub tab: PanelTab,
     pub view_state: PanelState,
     pub new_rem_repeat: RepeatMode,
@@ -187,7 +191,7 @@ impl ControlPanel {
         let hinst = unsafe { GetModuleHandleW(None)? };
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 w!("TaskbarCatPanel"),
                 w!("Con Mèo Taskbar"),
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -202,6 +206,7 @@ impl ControlPanel {
             )?
         };
         unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -275,6 +280,9 @@ impl ControlPanel {
             y: 0,
             scale,
             visible: false,
+            anim_open: 0.0,
+            anim_target: 0.0,
+            anim_vel: 0.0,
             tab: PanelTab::Ctrl,
             view_state: PanelState::Normal,
             new_rem_repeat: RepeatMode::Daily,
@@ -345,23 +353,92 @@ impl ControlPanel {
         }
     }
 
-    pub fn set_visible(&mut self, show: bool, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer, anchor_x_logical: Option<f32>) {
-        self.visible = show;
-        if show {
-            self.position_above_tray(bar_rect, dpi, renderer, anchor_x_logical);
+    pub fn is_open_or_opening(&self) -> bool {
+        self.visible && self.anim_target > 0.5
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.visible
+            && ((self.anim_open - self.anim_target).abs() > 0.002
+                || self.anim_vel.abs() > 0.02
+                || self.is_animating()
+                || !self.ripples.is_empty()
+                || self.press_flash.is_some())
+    }
+
+    pub fn apply_window_pose(&self) {
+        if !self.visible {
+            return;
+        }
+        let alpha = (self.anim_open.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let slide_y = ((1.0 - self.anim_open) * 24.0 * self.scale).round() as i32;
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.x,
+                self.y + slide_y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER,
+            );
+        }
+    }
+
+    pub fn begin_open(
+        &mut self,
+        bar_rect: RECT,
+        dpi: u32,
+        renderer: &D2DRenderer,
+        anchor_x_logical: Option<f32>,
+        activate: bool,
+    ) {
+        let was_visible = self.visible;
+        self.position_above_tray(bar_rect, dpi, renderer, anchor_x_logical);
+        self.visible = true;
+        self.anim_target = 1.0;
+        if !was_visible {
+            self.anim_open = 0.02;
+            self.anim_vel = 0.0;
+            self.apply_window_pose();
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = ShowWindow(self.hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
                 let wp = (PANEL_W * self.scale).round() as i32;
                 let hp = (PANEL_H * self.scale).round() as i32;
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, wp, hp, SWP_SHOWWINDOW);
+                let slide_y = ((1.0 - self.anim_open) * 24.0 * self.scale).round() as i32;
+                let flags = if activate {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW
+                };
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y + slide_y, wp, hp, flags);
+                if activate {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+            }
+        } else if activate {
+            unsafe {
                 let _ = SetForegroundWindow(self.hwnd);
             }
+        }
+        self.sync_ime_inputs();
+    }
+
+    pub fn begin_close(&mut self) {
+        if self.visible {
+            self.anim_target = 0.0;
+            self.drag_speed = false;
             self.sync_ime_inputs();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_visible(&mut self, show: bool, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer, anchor_x_logical: Option<f32>) {
+        if show {
+            self.begin_open(bar_rect, dpi, renderer, anchor_x_logical, true);
         } else {
-            self.sync_ime_inputs();
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            self.begin_close();
         }
     }
 
@@ -405,7 +482,40 @@ impl ControlPanel {
     }
 
     pub fn step_animation(&mut self, dt: f32, allow_bg_anim: bool) -> bool {
+        if !self.visible {
+            return false;
+        }
         let mut redraw = false;
+        let was_settled = (self.anim_open - self.anim_target).abs() <= 0.002 && self.anim_vel.abs() <= 0.02;
+        if !was_settled {
+            if self.anim_target > 0.5 {
+                // Snappy damped spring pop-out ("nảy ra") synced to monitor FPS.
+                let force = (1.0 - self.anim_open) * 380.0 - self.anim_vel * 26.0;
+                self.anim_vel += force * dt;
+                self.anim_open = (self.anim_open + self.anim_vel * dt).clamp(0.0, 1.06);
+                if (1.0 - self.anim_open).abs() < 0.002 && self.anim_vel.abs() < 0.02 {
+                    self.anim_open = 1.0;
+                    self.anim_vel = 0.0;
+                }
+            } else {
+                // Smooth exponential glide-down fade-out.
+                let k = 1.0 - (-18.0 * dt).exp();
+                self.anim_open += (0.0 - self.anim_open) * k;
+                self.anim_vel = 0.0;
+                if self.anim_open <= 0.015 {
+                    self.anim_open = 0.0;
+                    self.visible = false;
+                    self.sync_ime_inputs();
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    return false;
+                }
+            }
+            self.apply_window_pose();
+            self.sync_ime_inputs();
+            redraw = true;
+        }
         if allow_bg_anim {
             self.bg_time += dt;
             if self.last_bg_draw.elapsed() >= Duration::from_millis(33) {
@@ -443,7 +553,11 @@ impl ControlPanel {
     }
 
     pub fn sync_ime_inputs(&mut self) {
-        let show = self.visible && self.view_state == PanelState::Normal && self.tab == PanelTab::Rem;
+        let show = self.visible
+            && self.anim_target > 0.5
+            && self.anim_open >= 0.92
+            && self.view_state == PanelState::Normal
+            && self.tab == PanelTab::Rem;
         let scale_pct = (self.scale * 100.0).round() as i32;
         let key = (show, scale_pct);
         if self.ime_applied == Some(key) {
@@ -557,7 +671,16 @@ impl ControlPanel {
         unsafe {
             rt.BeginDraw();
             rt.SetDpi(96.0, 96.0);
-            rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: self.scale, M22: self.scale, ..Default::default() });
+            let s = (0.91 + 0.09 * self.anim_open).clamp(0.88, 1.03);
+            let ox = (PANEL_W * 0.5 * (1.0 - s)) * self.scale;
+            let oy = (PANEL_H * (1.0 - s)) * self.scale;
+            rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 {
+                M11: s * self.scale,
+                M22: s * self.scale,
+                M31: ox,
+                M32: oy,
+                ..Default::default()
+            });
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
             let (Ok(b_panel), Ok(b_head), Ok(b_card), Ok(b_elev), Ok(b_track), Ok(b_bd), Ok(b_ink), Ok(b_mut), Ok(b_grn), Ok(b_acc), Ok(b_asoft), Ok(b_afg), Ok(b_wht)) = (
