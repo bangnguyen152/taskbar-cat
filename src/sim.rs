@@ -321,17 +321,25 @@ impl Simulation {
         self.find_gap_index(x).is_some()
     }
 
-    pub fn house_x(&self, logical_w: f32) -> f32 {
+    pub fn default_house_x(&self, logical_w: f32) -> f32 {
         let max_x = (logical_w - 24.0).max(24.0);
-        if let Some(g) = self.gaps.last() {
-            (g.x2 - 24.0).max(g.x1 + 20.0).clamp(24.0, max_x)
+        if self.gaps.len() >= 2 {
+            let g = self.gaps[0];
+            (g.x2 - 20.0).max(g.x1 + 20.0).clamp(24.0, max_x)
+        } else if let Some(g) = self.gaps.first() {
+            (g.x1 + 24.0).min((g.x2 - 20.0).max(g.x1 + 20.0)).clamp(24.0, max_x)
         } else {
-            (logical_w - 260.0).clamp(24.0, max_x)
+            (logical_w * 0.5 - 200.0).clamp(24.0, max_x)
         }
     }
 
-    pub fn is_house_hit(&self, logical_w: f32, lx: f32, ly: f32) -> bool {
-        (lx - self.house_x(logical_w)).abs() <= 19.0 && ly >= FOOT_Y - 30.0 && ly <= CANVAS_H
+    pub fn house_x(&self, logical_w: f32, custom_x: Option<f32>) -> f32 {
+        let max_x = (logical_w - 24.0).max(24.0);
+        custom_x.unwrap_or_else(|| self.default_house_x(logical_w)).clamp(24.0, max_x)
+    }
+
+    pub fn is_house_hit(&self, logical_w: f32, custom_x: Option<f32>, lx: f32, ly: f32) -> bool {
+        (lx - self.house_x(logical_w, custom_x)).abs() <= 19.0 && ly >= FOOT_Y - 30.0 && ly <= CANVAS_H
     }
 
     pub fn nearest_gap_index(&self, x: f32) -> usize {
@@ -1281,17 +1289,22 @@ mod tests {
     }
 
     #[test]
-    fn house_hitbox_matches_rightmost_gap() {
+    fn house_defaults_left_of_start_and_respects_custom_x() {
         let cfg = AppConfig::default();
         let mut sim = Simulation::new(&cfg, 1);
         sim.set_gaps(vec![
             Gap { x1: 120.0, x2: 360.0 },
             Gap { x1: 760.0, x2: 1120.0 },
         ]);
-        let hx = sim.house_x(1280.0);
-        assert!((hx - 1096.0).abs() < 1e-3);
-        assert!(sim.is_house_hit(1280.0, hx, FOOT_Y - 10.0));
-        assert!(!sim.is_house_hit(1280.0, hx + 30.0, FOOT_Y - 10.0));
-        assert!(!sim.is_house_hit(1280.0, hx, 10.0));
+        let def_x = sim.house_x(1280.0, None);
+        assert!((def_x - 340.0).abs() < 1e-3);
+        assert!(sim.is_house_hit(1280.0, None, def_x, FOOT_Y - 10.0));
+        assert!(!sim.is_house_hit(1280.0, None, def_x + 30.0, FOOT_Y - 10.0));
+        assert!(!sim.is_house_hit(1280.0, None, def_x, 10.0));
+
+        let custom_x = sim.house_x(1280.0, Some(850.0));
+        assert!((custom_x - 850.0).abs() < 1e-3);
+        assert!(sim.is_house_hit(1280.0, Some(850.0), 850.0, FOOT_Y - 10.0));
+        assert!(!sim.is_house_hit(1280.0, Some(850.0), def_x, FOOT_Y - 10.0));
     }
 }

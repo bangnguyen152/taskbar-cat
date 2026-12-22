@@ -292,13 +292,17 @@ impl TaskbarOverlay {
         dark: bool,
         panel_open: bool,
         accent: u32,
+        house_x_custom: Option<f32>,
+        house_dragging: bool,
     ) {
         if !self.visible {
             return;
         }
         let logical_w = (self.width_px as f32) / self.scale;
         let hide_hat = has_headwear(season_fx, season, holiday);
-        let house_hovered = sim.mouse_in && sim.is_house_hit(logical_w, sim.mouse_x, sim.mouse_y);
+        let hx = sim.house_x(logical_w, house_x_custom);
+        let house_hovered = house_dragging
+            || (sim.mouse_in && sim.is_house_hit(logical_w, house_x_custom, sim.mouse_x, sim.mouse_y));
         let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
 
         unsafe {
@@ -323,7 +327,7 @@ impl TaskbarOverlay {
             draw_cat_house(
                 &rt,
                 renderer,
-                sim.house_x(logical_w),
+                hx,
                 season_fx,
                 season,
                 holiday,

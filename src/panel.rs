@@ -303,24 +303,30 @@ impl ControlPanel {
         }
     }
 
-    pub fn position_above_tray(&mut self, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer) {
+    pub fn position_above_tray(&mut self, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer, anchor_x_logical: Option<f32>) {
         let scale = (dpi.max(96) as f32) / 96.0;
         let wp = (PANEL_W * scale).round() as i32;
         let hp = (PANEL_H * scale).round() as i32;
         self.scale = scale;
         let _ = self.surface.resize_if_needed(renderer, wp, hp);
         let margin = (14.0 * scale).round() as i32;
-        self.x = (bar_rect.right - wp - margin).max(bar_rect.left + margin);
+        let raw_x = match anchor_x_logical {
+            Some(hx) => bar_rect.left + (hx * scale).round() as i32 - wp / 2,
+            None => bar_rect.right - wp - margin,
+        };
+        let min_x = bar_rect.left + margin;
+        let max_x = (bar_rect.right - wp - margin).max(min_x);
+        self.x = raw_x.clamp(min_x, max_x);
         self.y = (bar_rect.top - hp - margin).max(8);
         unsafe {
             let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, wp, hp, SWP_NOACTIVATE);
         }
     }
 
-    pub fn set_visible(&mut self, show: bool, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer) {
+    pub fn set_visible(&mut self, show: bool, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer, anchor_x_logical: Option<f32>) {
         self.visible = show;
         if show {
-            self.position_above_tray(bar_rect, dpi, renderer);
+            self.position_above_tray(bar_rect, dpi, renderer, anchor_x_logical);
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
                 let wp = (PANEL_W * self.scale).round() as i32;

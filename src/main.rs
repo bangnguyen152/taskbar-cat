@@ -51,15 +51,15 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_ESCAPE,
+    RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_ALT, MOD_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects, PeekMessageW,
     PostQuitMessage, RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE,
-    QS_ALLINPUT, WA_INACTIVE, WM_ACTIVATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    QS_ALLINPUT, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
 const HOTKEY_MEETING: i32 = 1;
@@ -90,6 +90,10 @@ struct AppState {
     overlay_dirty: bool,
     panel_closed_at: Instant,
     relaunch_exe: Option<PathBuf>,
+    house_drag_down: bool,
+    house_drag_moved: bool,
+    house_drag_start_x: f32,
+    house_drag_offset_x: f32,
     quit: bool,
     last_date: (i32, u32, u32),
 }
@@ -126,9 +130,13 @@ impl AppState {
     }
 
     fn toggle_panel(&mut self) {
+        self.toggle_panel_at(None);
+    }
+
+    fn toggle_panel_at(&mut self, anchor_x: Option<f32>) {
         let Some(tb) = self.primary_taskbar().cloned() else { return };
         let show = !self.panel.visible;
-        self.panel.set_visible(show, tb.bar_rect, tb.dpi, &self.renderer);
+        self.panel.set_visible(show, tb.bar_rect, tb.dpi, &self.renderer, anchor_x);
         if show {
             self.render_panel();
         } else {
@@ -243,7 +251,7 @@ impl AppState {
             }
             PanelAction::Close => {
                 if let Some(tb) = self.primary_taskbar().cloned() {
-                    self.panel.set_visible(false, tb.bar_rect, tb.dpi, &self.renderer);
+                    self.panel.set_visible(false, tb.bar_rect, tb.dpi, &self.renderer, None);
                 }
                 return;
             }
@@ -528,7 +536,7 @@ impl AppState {
                 if ov.is_buried_under_owner() {
                     ov.ensure_topmost();
                 }
-                ov.render(&self.renderer, &self.sim, self.cfg.cat_count, self.cfg.season_fx, season, holiday, dark, self.panel.visible, accent);
+                ov.render(&self.renderer, &self.sim, self.cfg.cat_count, self.cfg.season_fx, season, holiday, dark, self.panel.visible, accent, self.cfg.house_x, self.house_drag_moved);
             }
             self.overlay_dirty = false;
             if let (Some(rem), Some(tb)) = (self.sim.active_reminder.clone(), self.primary_taskbar().cloned()) {
@@ -558,7 +566,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     let ly = (y - ov.y) as f32 / ov.scale;
                     let logical_w = (ov.width_px as f32) / ov.scale;
                     // House button stays clickable even in Through mouse mode.
-                    if app.sim.is_house_hit(logical_w, lx, ly) {
+                    if app.sim.is_house_hit(logical_w, app.cfg.house_x, lx, ly) {
                         return true;
                     }
                     if app.cfg.mouse_mode == MouseMode::Through || ly < 22.0 {
@@ -583,6 +591,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_LBUTTONDOWN => {
             let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
             let ly_raw = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+            let mut capture_house = false;
             APP.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
@@ -594,10 +603,13 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                             .unwrap_or((1.0, 1200.0));
                         let lx = lx_raw / scale;
                         let ly = ly_raw / scale;
-                        if app.sim.is_house_hit(logical_w, lx, ly) {
-                            if app.panel_closed_at.elapsed() > Duration::from_millis(240) {
-                                app.toggle_panel();
-                            }
+                        if app.sim.is_house_hit(logical_w, app.cfg.house_x, lx, ly) {
+                            let cur_hx = app.sim.house_x(logical_w, app.cfg.house_x);
+                            app.house_drag_down = true;
+                            app.house_drag_moved = false;
+                            app.house_drag_start_x = lx;
+                            app.house_drag_offset_x = lx - cur_hx;
+                            capture_house = true;
                             return;
                         }
                         let accent = app.accent();
@@ -607,17 +619,118 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     }
                 }
             });
+            if capture_house {
+                SetCapture(hwnd);
+            }
             LRESULT(0)
         }
-        WM_MBUTTONDOWN => {
+        WM_MOUSEMOVE => {
             let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
             APP.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
-                        let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
+                        if !app.house_drag_down {
+                            return;
+                        }
+                        let (scale, logical_w) = app
+                            .overlays
+                            .iter()
+                            .find(|o| o.hwnd == hwnd)
+                            .map(|o| (o.scale, (o.width_px as f32) / o.scale))
+                            .unwrap_or((1.0, 1200.0));
+                        let lx = lx_raw / scale;
+                        if !app.house_drag_moved && (lx - app.house_drag_start_x).abs() > 5.0 {
+                            app.house_drag_moved = true;
+                        }
+                        if app.house_drag_moved {
+                            let max_x = (logical_w - 24.0).max(24.0);
+                            let target_x = (lx - app.house_drag_offset_x).clamp(24.0, max_x);
+                            let def_x = app.sim.default_house_x(logical_w);
+                            if (target_x - def_x).abs() <= 10.0 {
+                                app.cfg.house_x = None;
+                            } else {
+                                app.cfg.house_x = Some(target_x);
+                            }
+                            app.overlay_dirty = true;
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let mut release = false;
+            APP.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if !app.house_drag_down {
+                            return;
+                        }
+                        release = true;
+                        let moved = app.house_drag_moved;
+                        app.house_drag_down = false;
+                        app.house_drag_moved = false;
+                        let logical_w = app
+                            .overlays
+                            .iter()
+                            .find(|o| o.hwnd == hwnd)
+                            .map(|o| (o.width_px as f32) / o.scale)
+                            .unwrap_or(1200.0);
+                        let cur_hx = app.sim.house_x(logical_w, app.cfg.house_x);
+                        if moved {
+                            app.save();
+                            let accent = app.accent();
+                            let lbl = if app.cfg.house_x.is_none() { "Cạnh nút Start" } else { "Đã đặt nhà" };
+                            app.sim.emit_burst(cur_hx, sim::FOOT_Y - 22.0, sim::ParticleKind::Spark, 5, accent);
+                            app.sim.add_popup(cur_hx, sim::FOOT_Y - 36.0, lbl, accent);
+                            app.overlay_dirty = true;
+                        } else if app.panel_closed_at.elapsed() > Duration::from_millis(240) {
+                            app.toggle_panel_at(Some(cur_hx));
+                        }
+                    }
+                }
+            });
+            if release {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            APP.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.house_drag_down = false;
+                        app.house_drag_moved = false;
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
+            let ly_raw = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+            APP.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let (scale, logical_w) = app
+                            .overlays
+                            .iter()
+                            .find(|o| o.hwnd == hwnd)
+                            .map(|o| (o.scale, (o.width_px as f32) / o.scale))
+                            .unwrap_or((1.0, 1200.0));
+                        let lx = lx_raw / scale;
+                        let ly = ly_raw / scale;
                         let accent = app.accent();
+                        if app.sim.is_house_hit(logical_w, app.cfg.house_x, lx, ly) {
+                            app.cfg.house_x = None;
+                            app.save();
+                            let hx = app.sim.house_x(logical_w, None);
+                            app.sim.add_popup(hx, sim::FOOT_Y - 36.0, "Cạnh nút Start", accent);
+                            app.overlay_dirty = true;
+                            return;
+                        }
                         let kind = if app.sim.rng.next_f32() < 0.5 { ToyKind::Fish } else { ToyKind::Yarn };
-                        app.sim.drop_toy(kind, Some(lx_raw / scale), accent);
+                        app.sim.drop_toy(kind, Some(lx), accent);
                         app.overlay_dirty = true;
                     }
                 }
@@ -689,7 +802,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                                 MENU_MEETING => app.toggle_meeting(),
                                 MENU_CHECK_UPDATE => {
                                     if let Some(tb) = app.primary_taskbar().cloned() {
-                                        app.panel.set_visible(true, tb.bar_rect, tb.dpi, &app.renderer);
+                                        app.panel.set_visible(true, tb.bar_rect, tb.dpi, &app.renderer, None);
                                     }
                                     app.handle_panel_action(PanelAction::CheckUpdate);
                                 }
@@ -741,7 +854,7 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 || other == app.panel.edit_text;
                             if !is_child && app.panel.visible {
                                 if let Some(tb) = app.primary_taskbar().cloned() {
-                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer);
+                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer, None);
                                 }
                                 app.panel_closed_at = Instant::now();
                                 app.overlay_dirty = true;
@@ -759,7 +872,7 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         if let Some(app) = b.as_mut() {
                             if app.panel.visible {
                                 if let Some(tb) = app.primary_taskbar().cloned() {
-                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer);
+                                    app.panel.set_visible(false, tb.bar_rect, tb.dpi, &app.renderer, None);
                                 }
                                 app.panel_closed_at = Instant::now();
                                 app.overlay_dirty = true;
@@ -1010,6 +1123,10 @@ fn main() {
         overlay_dirty: true,
         panel_closed_at: Instant::now() - Duration::from_secs(10),
         relaunch_exe: None,
+        house_drag_down: false,
+        house_drag_moved: false,
+        house_drag_start_x: 0.0,
+        house_drag_offset_x: 0.0,
         quit: false,
         last_date: (y, mo, d),
     };
@@ -1021,7 +1138,7 @@ fn main() {
             let accent = a.accent();
             let (season, holiday) = resolve_season_mode(&a.cfg.season_mode, a.last_date.0, a.last_date.1, a.last_date.2);
             for ov in &a.overlays {
-                ov.render(&a.renderer, &a.sim, a.cfg.cat_count, a.cfg.season_fx, season, holiday, dark, false, accent);
+                ov.render(&a.renderer, &a.sim, a.cfg.cat_count, a.cfg.season_fx, season, holiday, dark, false, accent, a.cfg.house_x, false);
                 ov.ensure_topmost();
             }
             a.overlay_dirty = false;

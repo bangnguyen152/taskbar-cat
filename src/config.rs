@@ -136,6 +136,7 @@ pub struct AppConfig {
     pub next_rem_id: u32,
     pub first_run: bool,
     pub update_manifest_url: String,
+    pub house_x: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -192,6 +193,7 @@ impl Default for AppConfig {
             next_rem_id: 4,
             first_run: false,
             update_manifest_url: DEFAULT_MANIFEST_URL.to_string(),
+            house_x: None,
         }
     }
 }
@@ -217,6 +219,11 @@ impl AppConfig {
         }
         if self.update_manifest_url.trim().is_empty() {
             self.update_manifest_url = DEFAULT_MANIFEST_URL.to_string();
+        }
+        if let Some(x) = self.house_x {
+            if !x.is_finite() || x < 0.0 {
+                self.house_x = None;
+            }
         }
     }
 }
