@@ -321,6 +321,19 @@ impl Simulation {
         self.find_gap_index(x).is_some()
     }
 
+    pub fn house_x(&self, logical_w: f32) -> f32 {
+        let max_x = (logical_w - 24.0).max(24.0);
+        if let Some(g) = self.gaps.last() {
+            (g.x2 - 24.0).max(g.x1 + 20.0).clamp(24.0, max_x)
+        } else {
+            (logical_w - 260.0).clamp(24.0, max_x)
+        }
+    }
+
+    pub fn is_house_hit(&self, logical_w: f32, lx: f32, ly: f32) -> bool {
+        (lx - self.house_x(logical_w)).abs() <= 19.0 && ly >= FOOT_Y - 30.0 && ly <= CANVAS_H
+    }
+
     pub fn nearest_gap_index(&self, x: f32) -> usize {
         self.gaps
             .iter()
@@ -953,9 +966,23 @@ impl Simulation {
                         c.x += c.vx * dt;
                     }
                     if min_x >= max_x {
-                        c.x = (cur_gap.x1 + cur_gap.x2) * 0.5;
-                        c.vx = 0.0;
-                        c.mood = CatMood::Sit;
+                        if cfg.cross_apps && gaps_len >= 2 && c.cross_cooldown <= 0.0 {
+                            if let Some((best_i, _)) = self
+                                .gaps
+                                .iter()
+                                .enumerate()
+                                .max_by(|(_, a), (_, b)| (a.x2 - a.x1).total_cmp(&(b.x2 - b.x1)))
+                            {
+                                if best_i != c.active_gap_idx {
+                                    need_cross_to = Some(best_i);
+                                }
+                            }
+                        }
+                        if need_cross_to.is_none() {
+                            c.x = (cur_gap.x1 + cur_gap.x2) * 0.5;
+                            c.vx = 0.0;
+                            c.mood = CatMood::Sit;
+                        }
                     } else if c.x > max_x {
                         if cfg.cross_apps && c.active_gap_idx + 1 < gaps_len && c.cross_cooldown <= 0.0 && !self.mouse_in && self.toy.is_none() {
                             need_cross_to = Some(c.active_gap_idx + 1);
@@ -1251,5 +1278,20 @@ mod tests {
         sim.snooze_active_reminder(&mut cfg, "10:00", 0x0067c0);
         assert_eq!(cfg.reminders.len(), before + 1);
         assert!(sim.active_reminder.is_none());
+    }
+
+    #[test]
+    fn house_hitbox_matches_rightmost_gap() {
+        let cfg = AppConfig::default();
+        let mut sim = Simulation::new(&cfg, 1);
+        sim.set_gaps(vec![
+            Gap { x1: 120.0, x2: 360.0 },
+            Gap { x1: 760.0, x2: 1120.0 },
+        ]);
+        let hx = sim.house_x(1280.0);
+        assert!((hx - 1096.0).abs() < 1e-3);
+        assert!(sim.is_house_hit(1280.0, hx, FOOT_Y - 10.0));
+        assert!(!sim.is_house_hit(1280.0, hx + 30.0, FOOT_Y - 10.0));
+        assert!(!sim.is_house_hit(1280.0, hx, 10.0));
     }
 }

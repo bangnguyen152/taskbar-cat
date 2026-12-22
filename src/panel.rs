@@ -10,10 +10,14 @@ use crate::seasons::{
 use crate::sim::{fmt_hms, fmt_sec, CatMood, CatState, Simulation};
 use crate::styles::STYLES;
 use crate::updater::UpdateState;
+use std::time::{Duration, Instant};
 use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1RenderTarget, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
@@ -25,10 +29,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowTextW, SendMessageW, SetWindowPos, SetWindowTextW,
-    ShowWindow, ES_AUTOHSCROLL, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, SW_SHOWNA, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WM_SETFONT,
+    CreateWindowExW, DestroyWindow, GetWindowTextW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, ES_AUTOHSCROLL, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNA, WS_BORDER, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WM_SETFONT,
 };
 
 pub const PANEL_W: f32 = 496.0;
@@ -126,7 +130,7 @@ unsafe fn make_edit_font(scale: f32) -> HFONT {
         CLIP_DEFAULT_PRECIS.0 as u32,
         DEFAULT_QUALITY.0 as u32,
         (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-        w!("Segoe UI"),
+        w!("Google Sans"),
     )
 }
 
@@ -146,6 +150,8 @@ pub struct ControlPanel {
     pub view_state: PanelState,
     pub new_rem_repeat: RepeatMode,
     pub thumb_pos: f32,
+    pub bg_time: f32,
+    last_bg_draw: Instant,
     pub drag_speed: bool,
     ime_applied: Option<(bool, i32)>,
     last_font_scale_pct: i32,
@@ -253,6 +259,8 @@ impl ControlPanel {
             view_state: PanelState::Normal,
             new_rem_repeat: RepeatMode::Daily,
             thumb_pos: 0.0,
+            bg_time: 0.0,
+            last_bg_draw: Instant::now(),
             drag_speed: false,
             ime_applied: Some((false, (scale * 100.0).round() as i32)),
             last_font_scale_pct: (scale * 100.0).round() as i32,
@@ -318,6 +326,7 @@ impl ControlPanel {
                 let wp = (PANEL_W * self.scale).round() as i32;
                 let hp = (PANEL_H * self.scale).round() as i32;
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, wp, hp, SWP_SHOWWINDOW);
+                let _ = SetForegroundWindow(self.hwnd);
             }
             self.sync_ime_inputs();
         } else {
@@ -357,22 +366,28 @@ impl ControlPanel {
         (self.target_thumb() - self.thumb_pos).abs() > 0.004
     }
 
-    pub fn step_animation(&mut self, dt: f32) -> bool {
+    pub fn step_animation(&mut self, dt: f32, allow_bg_anim: bool) -> bool {
+        let mut redraw = false;
+        if allow_bg_anim {
+            self.bg_time += dt;
+            if self.last_bg_draw.elapsed() >= Duration::from_millis(33) {
+                redraw = true;
+            }
+        }
         let target = self.target_thumb();
         let diff = target - self.thumb_pos;
-        if diff.abs() <= 0.004 {
-            if self.thumb_pos != target {
+        if diff.abs() > 0.004 {
+            let alpha = 1.0 - (-22.0 * dt).exp();
+            self.thumb_pos += diff * alpha;
+            if (target - self.thumb_pos).abs() <= 0.004 {
                 self.thumb_pos = target;
-                return true;
             }
-            return false;
-        }
-        let alpha = 1.0 - (-22.0 * dt).exp();
-        self.thumb_pos += diff * alpha;
-        if (target - self.thumb_pos).abs() <= 0.004 {
+            redraw = true;
+        } else if self.thumb_pos != target {
             self.thumb_pos = target;
+            redraw = true;
         }
-        true
+        redraw
     }
 
     pub fn sync_ime_inputs(&mut self) {
@@ -533,10 +548,63 @@ impl ControlPanel {
                 rt.FillEllipse(&el(kx, y + sh * 0.5, kr, kr), &b_wht);
             };
 
-            // Shell
-            rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 22.0), &b_panel);
+            // Shell + animated ambient aurora background
+            let shell_rr = rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 22.0);
+            rt.FillRoundedRectangle(&shell_rr, &b_panel);
+            {
+                let t = self.bg_time;
+                let draw_orb = |cx: f32, cy: f32, rx: f32, ry: f32, hex: u32, peak_a: f32| {
+                    let stops = [
+                        D2D1_GRADIENT_STOP { position: 0.0, color: hex_cf(hex, peak_a) },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: hex_cf(hex, 0.0) },
+                    ];
+                    if let Ok(col) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) {
+                        let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            center: crate::renderer::pt(cx, cy),
+                            gradientOriginOffset: crate::renderer::pt(0.0, 0.0),
+                            radiusX: rx,
+                            radiusY: ry,
+                        };
+                        if let Ok(rb) = rt.CreateRadialGradientBrush(&props, None, &col) {
+                            rt.FillRoundedRectangle(&shell_rr, &rb);
+                        }
+                    }
+                };
+                let sec_col = match holiday {
+                    Some(crate::seasons::Holiday::Tet) | Some(crate::seasons::Holiday::VnHoliday) => 0xf59e0b,
+                    Some(crate::seasons::Holiday::Valentine) => 0xf472b6,
+                    Some(crate::seasons::Holiday::Halloween) => 0xa855f7,
+                    Some(crate::seasons::Holiday::Xmas) => 0x38bdf8,
+                    _ => match season {
+                        crate::seasons::Season::Winter => 0x38bdf8,
+                        crate::seasons::Season::Spring => 0xf472b6,
+                        crate::seasons::Season::Summer => 0xfbbf24,
+                        crate::seasons::Season::Autumn => 0xf97316,
+                    },
+                };
+                let (a1, a2, a3) = if dark { (0.20, 0.15, 0.11) } else { (0.14, 0.11, 0.08) };
+                draw_orb(130.0 + (t * 0.45).sin() * 76.0, 125.0 + (t * 0.33).cos() * 48.0, 220.0, 190.0, accent, a1);
+                draw_orb(370.0 + (t * 0.38).cos() * 70.0, 420.0 + (t * 0.49).sin() * 58.0, 235.0, 200.0, sec_col, a2);
+                draw_orb(250.0 + (t * 0.27).sin() * 95.0, 275.0 + (t * 0.41).cos() * 68.0, 190.0, 175.0, 0x818cf8, a3);
+
+                // Subtle slow-rising micro-bokeh sparkles behind cards.
+                if let Ok(sb) = make_brush(&rt, hex_cf(accent, 0.1)) {
+                    for i in 0..14u32 {
+                        let fi = i as f32;
+                        let speed = 0.032 + (fi * 0.007) % 0.028;
+                        let u = (fi * 0.217 + t * speed) % 1.0;
+                        let sx = 24.0 + ((fi * 73.1 + (t * 0.5 + fi).sin() * 14.0) % (PANEL_W - 48.0)).abs();
+                        let sy = (PANEL_H - 24.0) - u * (PANEL_H - 48.0);
+                        let r = 1.1 + (i % 3) as f32 * 0.48;
+                        let fade = (u * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+                        let col = if i % 2 == 0 { accent } else { sec_col };
+                        sb.SetColor(&hex_cf(col, fade * if dark { 0.18 } else { 0.13 }));
+                        rt.FillEllipse(&el(sx, sy, r, r), &sb);
+                    }
+                }
+            }
             rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, 64.0, 22.0), &b_head);
-            rt.DrawRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 22.0), &b_bd, 1.0, None);
+            rt.DrawRoundedRectangle(&shell_rr, &b_bd, 1.0, None);
             rt.FillRectangle(&rf(1.0, 64.0, PANEL_W - 2.0, 0.8), &b_bd);
 
             // Header live cat avatar (click -> tab Chọn mèo)
@@ -1010,6 +1078,7 @@ impl ControlPanel {
                 let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp);
             }
         }
+        self.last_bg_draw = Instant::now();
 
         // BitBlt straight from memory DC to window DC.
         unsafe {

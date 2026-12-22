@@ -25,18 +25,37 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Gdi::{AddFontMemResourceEx, RemoveFontMemResourceEx, HDC};
 
-static FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-static FONT_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+static FONT_UI_REGULAR: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Regular.ttf");
+static FONT_UI_BOLD: &[u8] = include_bytes!("../assets/fonts/GoogleSans-Bold.ttf");
+static FONT_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+static FONT_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+
+pub const UI_FONT_FAMILY: &str = "Google Sans";
 
 pub struct D2DRenderer {
     pub factory: ID2D1Factory,
     pub dwrite: IDWriteFactory,
     pub font_collection: Option<IDWriteFontCollection1>,
-    pub font_family: String,
+    pub ui_font_family: String,
+    pub mono_font_family: String,
     pub stroke_round: ID2D1StrokeStyle,
+    gdi_font_handles: Vec<HANDLE>,
     fmt_cache: RefCell<HashMap<(u32, bool, u8, bool), IDWriteTextFormat>>,
+}
+
+impl Drop for D2DRenderer {
+    fn drop(&mut self) {
+        unsafe {
+            for h in self.gdi_font_handles.drain(..) {
+                if !h.0.is_null() {
+                    let _ = RemoveFontMemResourceEx(h);
+                }
+            }
+        }
+    }
 }
 
 impl D2DRenderer {
@@ -47,7 +66,9 @@ impl D2DRenderer {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
             let mut font_collection = None;
-            let mut font_family = "Consolas".to_string();
+            let mut ui_font_family = "Segoe UI".to_string();
+            let mut mono_font_family = "Consolas".to_string();
+            let mut gdi_font_handles = Vec::new();
             if let Ok(dw5) = dwrite.cast::<IDWriteFactory5>() {
                 if let (Ok(loader), Ok(builder)) = (
                     dw5.CreateInMemoryFontFileLoader(),
@@ -64,14 +85,30 @@ impl D2DRenderer {
                             let _ = builder.AddFontFile(&file);
                         }
                     };
-                    add_font(&loader, FONT_REGULAR);
-                    add_font(&loader, FONT_BOLD);
+                    add_font(&loader, FONT_UI_REGULAR);
+                    add_font(&loader, FONT_UI_BOLD);
+                    add_font(&loader, FONT_MONO_REGULAR);
+                    add_font(&loader, FONT_MONO_BOLD);
                     if let Ok(set) = builder.CreateFontSet() {
                         if let Ok(col) = dw5.CreateFontCollectionFromFontSet(&set) {
                             font_collection = Some(col);
-                            font_family = "JetBrains Mono".to_string();
+                            ui_font_family = UI_FONT_FAMILY.to_string();
+                            mono_font_family = "JetBrains Mono".to_string();
                         }
                     }
+                }
+            }
+            // Register Google Sans in GDI too so native Win32 EDIT controls can render it.
+            for bytes in [FONT_UI_REGULAR, FONT_UI_BOLD] {
+                let num_fonts = 0u32;
+                let h = AddFontMemResourceEx(
+                    bytes.as_ptr() as *const _,
+                    bytes.len() as u32,
+                    None,
+                    &num_fonts,
+                );
+                if !h.0.is_null() {
+                    gdi_font_handles.push(h);
                 }
             }
 
@@ -88,8 +125,10 @@ impl D2DRenderer {
                 factory,
                 dwrite,
                 font_collection,
-                font_family,
+                ui_font_family,
+                mono_font_family,
                 stroke_round,
+                gdi_font_handles,
                 fmt_cache: RefCell::new(HashMap::new()),
             })
         }
@@ -130,66 +169,43 @@ impl D2DRenderer {
             DWRITE_FONT_WEIGHT_NORMAL
         };
         unsafe {
-            let fmt = if mono {
-                let family_w: Vec<u16> = self.font_family.encode_utf16().chain(Some(0)).collect();
-                if let Some(ref col) = self.font_collection {
-                    self.dwrite.CreateTextFormat(
-                        windows::core::PCWSTR(family_w.as_ptr()),
-                        col,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        size,
-                        locale_w,
-                    )?
-                } else {
-                    self.dwrite.CreateTextFormat(
-                        windows::core::PCWSTR(family_w.as_ptr()),
+            let target_family = if mono {
+                &self.mono_font_family
+            } else {
+                &self.ui_font_family
+            };
+            let family_w: Vec<u16> = target_family.encode_utf16().chain(Some(0)).collect();
+            let fmt = if let Some(ref col) = self.font_collection {
+                match self.dwrite.CreateTextFormat(
+                    windows::core::PCWSTR(family_w.as_ptr()),
+                    col,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    locale_w,
+                ) {
+                    Ok(f) => f,
+                    Err(_) => self.dwrite.CreateTextFormat(
+                        w!("Segoe UI"),
                         None,
                         weight,
                         DWRITE_FONT_STYLE_NORMAL,
                         DWRITE_FONT_STRETCH_NORMAL,
                         size,
                         locale_w,
-                    )?
+                    )?,
                 }
             } else {
-                let ui_res = self.dwrite.CreateTextFormat(
-                    w!("Segoe UI"),
+                self.dwrite.CreateTextFormat(
+                    windows::core::PCWSTR(family_w.as_ptr()),
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     locale_w,
-                );
-                match ui_res {
-                    Ok(f) => f,
-                    Err(_) => {
-                        let family_w: Vec<u16> = self.font_family.encode_utf16().chain(Some(0)).collect();
-                        if let Some(ref col) = self.font_collection {
-                            self.dwrite.CreateTextFormat(
-                                windows::core::PCWSTR(family_w.as_ptr()),
-                                col,
-                                weight,
-                                DWRITE_FONT_STYLE_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL,
-                                size,
-                                locale_w,
-                            )?
-                        } else {
-                            self.dwrite.CreateTextFormat(
-                                windows::core::PCWSTR(family_w.as_ptr()),
-                                None,
-                                weight,
-                                DWRITE_FONT_STYLE_NORMAL,
-                                DWRITE_FONT_STRETCH_NORMAL,
-                                size,
-                                locale_w,
-                            )?
-                        }
-                    }
-                }
+                )?
             };
             let talign = match align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1106,6 +1122,161 @@ pub fn draw_toy(rt: &ID2D1RenderTarget, d: &D2DRenderer, toy: &Toy) {
             }
         }
         rt.SetTransform(&prev);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_cat_house(
+    rt: &ID2D1RenderTarget,
+    d: &D2DRenderer,
+    hx: f32,
+    season_fx: bool,
+    season: Season,
+    holiday: Option<Holiday>,
+    dark: bool,
+    accent: u32,
+    night: bool,
+    panel_open: bool,
+    hovered: bool,
+    t: f32,
+) {
+    let base_y = FOOT_Y - 1.0;
+    let wall_w = 24.0;
+    let wall_h = 15.0;
+    let wall_top = base_y - wall_h;
+    let roof_peak = wall_top - 11.5;
+    let roof_col = match holiday {
+        Some(Holiday::Tet) | Some(Holiday::VnHoliday) => 0xdc2626,
+        Some(Holiday::Halloween) => 0x6b21a8,
+        Some(Holiday::Valentine) => 0xec4899,
+        Some(Holiday::Xmas) => 0xb91c1c,
+        _ => accent,
+    };
+    let wall_col = if dark { 0x2b3040 } else { 0xfff8ee };
+    let border_col = if dark { 0xffffff } else { 0x0f172a };
+    let border_a = if dark { 0.22 } else { 0.16 };
+    let lit = panel_open || hovered || night;
+
+    unsafe {
+        // Subtle glow aura behind house on hover / open panel.
+        if panel_open || hovered {
+            let pulse = (t * 3.0).sin() * 1.4;
+            let alpha = if panel_open { 0.30 } else { 0.20 };
+            if let Ok(aura) = make_brush(rt, hex_cf(accent, alpha)) {
+                rt.FillEllipse(&el(hx, wall_top + 4.0, 19.0 + pulse, 15.0 + pulse * 0.6), &aura);
+            }
+        }
+
+        // Tiny chimney + rising smoke puff at night or when panel is open.
+        if let (Ok(bw), Ok(bb), Ok(br)) = (
+            make_brush(rt, hex_cf(wall_col, 0.98)),
+            make_brush(rt, hex_cf(border_col, border_a)),
+            make_brush(rt, hex_cf(roof_col, 1.0)),
+        ) {
+            rt.FillRoundedRectangle(&rrf(hx + 5.5, roof_peak + 2.5, 4.2, 8.5, 1.0), &br);
+            if lit {
+                if let Ok(smk) = make_brush(rt, hex_cf(if dark { 0xe2e8f0 } else { 0x94a3b8 }, 0.38)) {
+                    let u = (t * 0.7) % 1.0;
+                    smk.SetColor(&hex_cf(if dark { 0xe2e8f0 } else { 0x94a3b8 }, (1.0 - u) * 0.42));
+                    rt.FillEllipse(&el(hx + 7.6 + (t * 2.0).sin() * 1.6, roof_peak + 1.0 - u * 9.0, 1.8 + u * 1.6, 1.5 + u * 1.2), &smk);
+                }
+            }
+
+            // Walls
+            rt.FillRoundedRectangle(&rrf(hx - wall_w * 0.5, wall_top, wall_w, wall_h, 2.5), &bw);
+            rt.DrawRoundedRectangle(&rrf(hx - wall_w * 0.5, wall_top, wall_w, wall_h, 2.5), &bb, 0.9, None);
+
+            // Cute cat-ear roof
+            fill_poly(&d.factory, rt, &br, &[(hx - 10.2, roof_peak + 6.5), (hx - 8.2, roof_peak - 2.6), (hx - 3.6, roof_peak + 4.0)], None);
+            fill_poly(&d.factory, rt, &br, &[(hx + 10.2, roof_peak + 6.5), (hx + 8.2, roof_peak - 2.6), (hx + 3.6, roof_peak + 4.0)], None);
+            fill_poly(
+                &d.factory,
+                rt,
+                &br,
+                &[(hx - 15.2, wall_top + 1.2), (hx, roof_peak), (hx + 15.2, wall_top + 1.2)],
+                Some((&bb, 0.8)),
+            );
+
+            // Inner ear blush
+            if let Ok(ear_in) = make_brush(rt, hex_cf(0xfda4af, 0.85)) {
+                fill_poly(&d.factory, rt, &ear_in, &[(hx - 8.6, roof_peak + 4.2), (hx - 7.8, roof_peak - 0.6), (hx - 5.2, roof_peak + 3.2)], None);
+                fill_poly(&d.factory, rt, &ear_in, &[(hx + 8.6, roof_peak + 4.2), (hx + 7.8, roof_peak - 0.6), (hx + 5.2, roof_peak + 3.2)], None);
+            }
+
+            // Winter / Xmas snow cap on roof eaves
+            if season_fx && (season == Season::Winter || holiday == Some(Holiday::Xmas)) {
+                if let Ok(snow) = make_brush(rt, hex_cf(0xffffff, 0.95)) {
+                    rt.DrawLine(pt(hx - 14.5, wall_top + 0.8), pt(hx, roof_peak + 0.8), &snow, 2.2, &d.stroke_round);
+                    rt.DrawLine(pt(hx + 14.5, wall_top + 0.8), pt(hx, roof_peak + 0.8), &snow, 2.2, &d.stroke_round);
+                }
+            }
+
+            // Seasonal mini ornament on house
+            if season_fx {
+                match holiday {
+                    Some(Holiday::Xmas) => {
+                        if let (Ok(grn), Ok(red)) = (make_brush(rt, hex_cf(0x16a34a, 1.0)), make_brush(rt, hex_cf(0xef4444, 1.0))) {
+                            rt.FillEllipse(&el(hx, wall_top + 1.8, 2.6, 2.6), &grn);
+                            rt.FillEllipse(&el(hx, wall_top + 1.8, 1.1, 1.1), &red);
+                        }
+                    }
+                    Some(Holiday::Tet) => {
+                        if let (Ok(red), Ok(gold)) = (make_brush(rt, hex_cf(0xdc2626, 1.0)), make_brush(rt, hex_cf(0xfacc15, 1.0))) {
+                            let sway = (t * 3.0).sin() * 1.1;
+                            rt.DrawLine(pt(hx - 11.5, wall_top + 1.2), pt(hx - 11.5 + sway, wall_top + 5.0), &gold, 0.8, &d.stroke_round);
+                            rt.FillEllipse(&el(hx - 11.5 + sway, wall_top + 6.6, 2.2, 2.4), &red);
+                        }
+                    }
+                    Some(Holiday::Valentine) | None if season == Season::Spring => {
+                        if let (Ok(pk), Ok(yl)) = (make_brush(rt, hex_cf(0xf9a8d4, 1.0)), make_brush(rt, hex_cf(0xfacc15, 1.0))) {
+                            rt.FillEllipse(&el(hx, wall_top + 1.6, 2.2, 2.2), &pk);
+                            rt.FillEllipse(&el(hx, wall_top + 1.6, 0.9, 0.9), &yl);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            // Arched doorway + tiny attic window
+            let door_col = if lit { 0xfbbf24 } else if dark { 0x161922 } else { 0x475569 };
+            if let Ok(db) = make_brush(rt, hex_cf(door_col, 1.0)) {
+                rt.FillRoundedRectangle(&rrf(hx - 4.4, base_y - 10.5, 8.8, 10.5, 4.2), &db);
+                rt.FillRectangle(&rf(hx - 4.4, base_y - 5.0, 8.8, 5.0), &db);
+                if lit {
+                    rt.FillEllipse(&el(hx, roof_peak + 6.2, 2.1, 2.1), &db);
+                } else if let Ok(win_b) = make_brush(rt, hex_cf(0x94a3b8, 0.5)) {
+                    rt.FillEllipse(&el(hx, roof_peak + 6.2, 2.1, 2.1), &win_b);
+                }
+            }
+            if hovered || panel_open {
+                if let Ok(rim) = make_brush(rt, hex_cf(accent, 0.85)) {
+                    rt.DrawRoundedRectangle(&rrf(hx - wall_w * 0.5, wall_top, wall_w, wall_h, 2.5), &rim, 1.2, None);
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_sleep_zzz(rt: &ID2D1RenderTarget, d: &D2DRenderer, c: &CatState, dark: bool) {
+    let rig = get_cat_rig(STYLES[c.style_idx % STYLES.len()].id);
+    let base_x = c.x + c.dir * (rig.hx + 4.0);
+    let base_y = FOOT_Y - c.jump_y + rig.hy - 8.0;
+    let col = if dark { 0x93c5fd } else { 0x2563eb };
+    unsafe {
+        if let Ok(b) = make_brush(rt, hex_cf(col, 0.85)) {
+            let phase = (c.t * 0.65) % 1.0;
+            for (k, ch, sz) in [(0.0f32, "z", 9.0f32), (0.45, "Z", 11.5)] {
+                let u = (phase + k) % 1.0;
+                let a = (u * PI).sin().clamp(0.0, 1.0) * 0.9;
+                let zx = base_x + u * 9.0 + (c.t * 2.0 + k * 4.0).sin() * 1.6;
+                let zy = base_y - u * 13.0;
+                b.SetColor(&hex_cf(col, a));
+                if let Ok(fmt) = d.text_format(sz, true, TextAlign::Center) {
+                    let wt: Vec<u16> = ch.encode_utf16().collect();
+                    rt.DrawText(&wt, &fmt, &rf(zx - 8.0, zy - 8.0, 16.0, 16.0), &b, Default::default(), Default::default());
+                }
+            }
+        }
     }
 }
 

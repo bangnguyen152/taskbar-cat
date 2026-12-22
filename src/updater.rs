@@ -108,6 +108,17 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 pub const WM_UPDATE_RESTART: u32 = WM_APP + 20;
 
 #[cfg(windows)]
+pub fn spawn_detached(exe_path: &Path) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    std::process::Command::new(exe_path)
+        .arg("--updated")
+        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+        .spawn()
+}
+
+#[cfg(windows)]
 pub fn spawn_update_flow(
     manifest_url: String,
     current_version: String,
@@ -167,7 +178,7 @@ pub fn spawn_update_flow(
             return;
         }
         set(UpdateState::Ready(manifest.version));
-        let _ = std::process::Command::new(&cur_exe).spawn();
+        // Main thread performs clean shutdown, releases mutex, then spawns detached updated exe.
         if notify_hwnd_raw != 0 {
             unsafe {
                 let hwnd = windows::Win32::Foundation::HWND(notify_hwnd_raw as *mut core::ffi::c_void);
@@ -340,5 +351,14 @@ mod tests {
         assert_eq!(fs::read(dir.join("taskbar-cat.exe.bak")).unwrap(), b"old-version");
         assert!(!dir.join("taskbar-cat.exe.new").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_manifest_with_utf8_bom() {
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"version":"1.0.2","download_url":"https://example.com/a.exe","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}"#);
+        let clean = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let m: UpdateManifest = serde_json::from_slice(clean).unwrap();
+        assert_eq!(m.version, "1.0.2");
     }
 }

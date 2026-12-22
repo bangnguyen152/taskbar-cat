@@ -1,7 +1,7 @@
 use crate::renderer::{
-    bind_dc, draw_particles_and_popups, draw_season_ground, draw_season_weather,
-    draw_seasonal_accessory, draw_style_cat, draw_toy, el, hex_cf, make_brush, mat_translate,
-    D2DRenderer, GroundGeometryCache,
+    bind_dc, draw_cat_house, draw_particles_and_popups, draw_season_ground, draw_season_weather,
+    draw_seasonal_accessory, draw_sleep_zzz, draw_style_cat, draw_toy, el, hex_cf, make_brush,
+    mat_translate, D2DRenderer, GroundGeometryCache,
 };
 use crate::seasons::{has_headwear, Holiday, Season};
 use crate::sim::{CatMood, Simulation, CANVAS_H, FOOT_Y};
@@ -290,12 +290,15 @@ impl TaskbarOverlay {
         season: Season,
         holiday: Option<Holiday>,
         dark: bool,
+        panel_open: bool,
+        accent: u32,
     ) {
         if !self.visible {
             return;
         }
         let logical_w = (self.width_px as f32) / self.scale;
         let hide_hat = has_headwear(season_fx, season, holiday);
+        let house_hovered = sim.mouse_in && sim.is_house_hit(logical_w, sim.mouse_x, sim.mouse_y);
         let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
 
         unsafe {
@@ -316,6 +319,21 @@ impl TaskbarOverlay {
                 let mut cache = self.ground_cache.borrow_mut();
                 draw_season_ground(&rt, &renderer.factory, &mut cache, logical_w, season, holiday, sim.time_sec, dark);
             }
+
+            draw_cat_house(
+                &rt,
+                renderer,
+                sim.house_x(logical_w),
+                season_fx,
+                season,
+                holiday,
+                dark,
+                accent,
+                sim.night,
+                panel_open,
+                house_hovered,
+                sim.time_sec,
+            );
 
             if let Some(ref toy) = sim.toy {
                 draw_toy(&rt, renderer, toy);
@@ -377,6 +395,9 @@ impl TaskbarOverlay {
                 }
                 if layer_ok.is_some() {
                     rt.PopLayer();
+                }
+                if c.mood == CatMood::Sleep {
+                    draw_sleep_zzz(&rt, renderer, c, dark);
                 }
             }
 
