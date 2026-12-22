@@ -325,6 +325,20 @@ pub fn discover_taskbars_fast() -> Vec<TaskbarInfo> {
     list
 }
 
+/// Ultra-fast rect-only update for already discovered taskbars (<0.02ms, no EnumWindows/RPC).
+pub fn refresh_existing_taskbar_rects(taskbars: &mut [TaskbarInfo]) {
+    for tb in taskbars.iter_mut() {
+        let mut bar_rect = RECT::default();
+        unsafe {
+            if GetWindowRect(tb.hwnd, &mut bar_rect).is_ok() {
+                tb.bar_rect = bar_rect;
+                let bar_h = bar_rect.bottom - bar_rect.top;
+                tb.is_hidden_now = bar_h <= 8 || bar_rect.top >= tb.monitor_rect.bottom - 4;
+            }
+        }
+    }
+}
+
 /// Spawns a single background UI Automation worker that scans Windows 11 taskbar button bounds
 /// off the UI thread so startup is instant and frames never stutter.
 pub fn start_uia_gap_worker(primary_hwnd_raw: isize) -> Arc<Mutex<Option<Vec<Gap>>>> {

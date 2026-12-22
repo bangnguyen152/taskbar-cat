@@ -11,22 +11,28 @@ use crate::sim::{fmt_hms, fmt_sec, CatMood, CatState, Simulation};
 use crate::styles::STYLES;
 use crate::updater::UpdateState;
 use windows::core::{w, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Direct2D::ID2D1RenderTarget;
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND,
 };
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetBkMode, SetTextColor,
+    DEFAULT_CHARSET, DEFAULT_QUALITY, FW_NORMAL, HBRUSH, HDC, HFONT, OPAQUE, OUT_DEFAULT_PRECIS,
+    CLIP_DEFAULT_PRECIS, DEFAULT_PITCH, FF_DONTCARE,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindowTextW, SetWindowPos, SetWindowTextW, ShowWindow,
-    ES_AUTOHSCROLL, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_BORDER,
-    WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    CreateWindowExW, DestroyWindow, GetWindowTextW, SendMessageW, SetWindowPos, SetWindowTextW,
+    ShowWindow, ES_AUTOHSCROLL, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, SW_SHOWNA, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WM_SETFONT,
 };
 
-pub const PANEL_W: f32 = 428.0;
-pub const PANEL_H: f32 = 468.0;
+pub const PANEL_W: f32 = 496.0;
+pub const PANEL_H: f32 = 552.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelTab {
@@ -104,10 +110,33 @@ impl HitRect {
     }
 }
 
+unsafe fn make_edit_font(scale: f32) -> HFONT {
+    let height = -(14.0 * scale).round() as i32;
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        CLIP_DEFAULT_PRECIS.0 as u32,
+        DEFAULT_QUALITY.0 as u32,
+        (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+        w!("Segoe UI"),
+    )
+}
+
 pub struct ControlPanel {
     pub hwnd: HWND,
     pub edit_time: HWND,
     pub edit_text: HWND,
+    pub edit_font: HFONT,
+    pub brush_edit_dark: HBRUSH,
+    pub brush_edit_light: HBRUSH,
     pub surface: LayeredSurface,
     pub x: i32,
     pub y: i32,
@@ -118,6 +147,9 @@ pub struct ControlPanel {
     pub new_rem_repeat: RepeatMode,
     pub thumb_pos: f32,
     pub drag_speed: bool,
+    ime_applied: Option<(bool, i32)>,
+    last_font_scale_pct: i32,
+    last_dark: Option<bool>,
     hits: Vec<HitRect>,
 }
 
@@ -132,7 +164,7 @@ impl ControlPanel {
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 w!("TaskbarCatPanel"),
                 w!("Con Mèo Taskbar"),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
                 wp,
@@ -159,11 +191,14 @@ impl ControlPanel {
                 Default::default(),
                 w!("EDIT"),
                 w!("16:30"),
-                WS_CHILD | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 0,
                 0,
-                64,
-                24,
+                74,
+                30,
                 hwnd,
                 None,
                 hinst,
@@ -175,27 +210,40 @@ impl ControlPanel {
                 Default::default(),
                 w!("EDIT"),
                 w!("Uống nước & giãn cơ"),
-                WS_CHILD | WS_BORDER | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                WS_CHILD
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 0,
                 0,
-                190,
-                24,
+                226,
+                30,
                 hwnd,
                 None,
                 hinst,
                 None,
             )?
         };
-        unsafe {
+        let (edit_font, brush_edit_dark, brush_edit_light) = unsafe {
+            let font = make_edit_font(scale);
+            let _ = SendMessageW(edit_time, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            let _ = SendMessageW(edit_text, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = ShowWindow(edit_time, SW_HIDE);
             let _ = ShowWindow(edit_text, SW_HIDE);
-        }
+            // #272b33 in BGR = 0x00332b27
+            let bd = CreateSolidBrush(COLORREF(0x00332b27));
+            let bl = CreateSolidBrush(COLORREF(0x00ffffff));
+            (font, bd, bl)
+        };
 
         let surface = LayeredSurface::new(renderer, wp, hp)?;
         Ok(Self {
             hwnd,
             edit_time,
             edit_text,
+            edit_font,
+            brush_edit_dark,
+            brush_edit_light,
             surface,
             x: 0,
             y: 0,
@@ -206,8 +254,26 @@ impl ControlPanel {
             new_rem_repeat: RepeatMode::Daily,
             thumb_pos: 0.0,
             drag_speed: false,
+            ime_applied: Some((false, (scale * 100.0).round() as i32)),
+            last_font_scale_pct: (scale * 100.0).round() as i32,
+            last_dark: None,
             hits: Vec::new(),
         })
+    }
+
+    pub fn handle_ctlcolor_edit(&self, hdc: HDC, dark: bool) -> HBRUSH {
+        unsafe {
+            SetBkMode(hdc, OPAQUE);
+            if dark {
+                SetTextColor(hdc, COLORREF(0x00f9f5f1)); // #f1f5f9
+                SetBkColor(hdc, COLORREF(0x00332b27)); // #272b33
+                self.brush_edit_dark
+            } else {
+                SetTextColor(hdc, COLORREF(0x002a170f)); // #0f172a
+                SetBkColor(hdc, COLORREF(0x00ffffff));
+                self.brush_edit_light
+            }
+        }
     }
 
     pub fn read_reminder_inputs(&self) -> (String, String) {
@@ -253,10 +319,10 @@ impl ControlPanel {
                 let hp = (PANEL_H * self.scale).round() as i32;
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, wp, hp, SWP_SHOWWINDOW);
             }
+            self.sync_ime_inputs();
         } else {
+            self.sync_ime_inputs();
             unsafe {
-                let _ = ShowWindow(self.edit_time, SW_HIDE);
-                let _ = ShowWindow(self.edit_text, SW_HIDE);
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
         }
@@ -272,26 +338,92 @@ impl ControlPanel {
     }
 
     pub fn speed_from_x(&self, lx: f32) -> f32 {
-        let track_x = 186.0f32;
-        let track_w = 180.0f32;
+        let track_x = 164.0f32;
+        let track_w = 250.0f32;
         let pct = ((lx - track_x) / track_w).clamp(0.0, 1.0);
         0.5 + pct * (2.4 - 0.5)
     }
 
-    pub fn sync_ime_inputs(&self) {
+    fn target_thumb(&self) -> f32 {
+        match self.tab {
+            PanelTab::Ctrl => 0.0,
+            PanelTab::Cats => 1.0,
+            PanelTab::Rem => 2.0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_animating(&self) -> bool {
+        (self.target_thumb() - self.thumb_pos).abs() > 0.004
+    }
+
+    pub fn step_animation(&mut self, dt: f32) -> bool {
+        let target = self.target_thumb();
+        let diff = target - self.thumb_pos;
+        if diff.abs() <= 0.004 {
+            if self.thumb_pos != target {
+                self.thumb_pos = target;
+                return true;
+            }
+            return false;
+        }
+        let alpha = 1.0 - (-22.0 * dt).exp();
+        self.thumb_pos += diff * alpha;
+        if (target - self.thumb_pos).abs() <= 0.004 {
+            self.thumb_pos = target;
+        }
+        true
+    }
+
+    pub fn sync_ime_inputs(&mut self) {
         let show = self.visible && self.view_state == PanelState::Normal && self.tab == PanelTab::Rem;
+        let scale_pct = (self.scale * 100.0).round() as i32;
+        let key = (show, scale_pct);
+        if self.ime_applied == Some(key) {
+            return;
+        }
+        self.ime_applied = Some(key);
+
         unsafe {
+            if scale_pct != self.last_font_scale_pct {
+                self.last_font_scale_pct = scale_pct;
+                let old = self.edit_font;
+                let nf = make_edit_font(self.scale);
+                self.edit_font = nf;
+                let _ = SendMessageW(self.edit_time, WM_SETFONT, WPARAM(nf.0 as usize), LPARAM(1));
+                let _ = SendMessageW(self.edit_text, WM_SETFONT, WPARAM(nf.0 as usize), LPARAM(1));
+                if !old.0.is_null() {
+                    let _ = DeleteObject(old);
+                }
+            }
             if show {
-                let tx = (14.0 * self.scale).round() as i32;
-                let ty = (368.0 * self.scale).round() as i32;
-                let tw = (66.0 * self.scale).round() as i32;
-                let th = (24.0 * self.scale).round() as i32;
-                let mx = (84.0 * self.scale).round() as i32;
-                let mw = (196.0 * self.scale).round() as i32;
-                let _ = SetWindowPos(self.edit_time, HWND::default(), tx, ty, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                let _ = SetWindowPos(self.edit_text, HWND::default(), mx, ty, mw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                let _ = ShowWindow(self.edit_time, SW_SHOW);
-                let _ = ShowWindow(self.edit_text, SW_SHOW);
+                let tx = (16.0 * self.scale).round() as i32;
+                let ty = (436.0 * self.scale).round() as i32;
+                let tw = (74.0 * self.scale).round() as i32;
+                let th = (30.0 * self.scale).round() as i32;
+                let mx = (96.0 * self.scale).round() as i32;
+                let mw = (226.0 * self.scale).round() as i32;
+                // Always pass SWP_NOZORDER | SWP_NOACTIVATE so WM_PAINT never swaps child Z-order.
+                let _ = SetWindowPos(
+                    self.edit_time,
+                    HWND::default(),
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = SetWindowPos(
+                    self.edit_text,
+                    HWND::default(),
+                    mx,
+                    ty,
+                    mw,
+                    th,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.edit_time, SW_SHOWNA);
+                let _ = ShowWindow(self.edit_text, SW_SHOWNA);
             } else {
                 let _ = ShowWindow(self.edit_time, SW_HIDE);
                 let _ = ShowWindow(self.edit_text, SW_HIDE);
@@ -314,32 +446,22 @@ impl ControlPanel {
         if !self.visible {
             return;
         }
-        unsafe {
-            let dm = if dark { 1i32 } else { 0i32 };
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dm as *const _ as *const _,
-                std::mem::size_of_val(&dm) as u32,
-            );
+        if self.last_dark != Some(dark) {
+            self.last_dark = Some(dark);
+            unsafe {
+                let dm = if dark { 1i32 } else { 0i32 };
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    &dm as *const _ as *const _,
+                    std::mem::size_of_val(&dm) as u32,
+                );
+            }
         }
         self.sync_ime_inputs();
 
-        let target_thumb = match self.tab {
-            PanelTab::Ctrl => 0.0,
-            PanelTab::Cats => 1.0,
-            PanelTab::Rem => 2.0,
-        };
-        self.thumb_pos += (target_thumb - self.thumb_pos) * 0.35;
-        if (target_thumb - self.thumb_pos).abs() < 0.01 {
-            self.thumb_pos = target_thumb;
-        }
-
         let wp = (PANEL_W * self.scale).round() as i32;
         let hp = (PANEL_H * self.scale).round() as i32;
-        if bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp).is_err() {
-            return;
-        }
         let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
 
         self.hits.clear();
@@ -350,7 +472,7 @@ impl ControlPanel {
         let hmeta = holiday.map(holiday_meta);
 
         // Theme palette
-        let panel_bg = if dark { hex_cf(0x1c1e26, 0.94) } else { hex_cf(0xfafbfe, 0.95) };
+        let panel_bg = if dark { hex_cf(0x1c1e26, 0.96) } else { hex_cf(0xfafbfe, 0.97) };
         let head_bg = if dark { hex_cf(0xffffff, 0.03) } else { hex_cf(0xffffff, 0.55) };
         let card_bg = if dark { hex_cf(0xffffff, 0.065) } else { hex_cf(0xffffff, 0.72) };
         let card_elev = if dark { hex_cf(0xffffff, 0.13) } else { hex_cf(0xffffff, 0.96) };
@@ -371,7 +493,7 @@ impl ControlPanel {
             rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: self.scale, M22: self.scale, ..Default::default() });
             rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
 
-            let (Ok(b_panel), Ok(b_head), Ok(b_card), Ok(b_elev), Ok(b_track), Ok(b_bd), Ok(b_ink), Ok(b_mut), Ok(b_grn), Ok(b_acc), Ok(b_asoft), Ok(b_afg)) = (
+            let (Ok(b_panel), Ok(b_head), Ok(b_card), Ok(b_elev), Ok(b_track), Ok(b_bd), Ok(b_ink), Ok(b_mut), Ok(b_grn), Ok(b_acc), Ok(b_asoft), Ok(b_afg), Ok(b_wht)) = (
                 make_brush(&rt, panel_bg),
                 make_brush(&rt, head_bg),
                 make_brush(&rt, card_bg),
@@ -384,6 +506,7 @@ impl ControlPanel {
                 make_brush(&rt, acc_cf),
                 make_brush(&rt, acc_soft),
                 make_brush(&rt, acc_fg),
+                make_brush(&rt, hex_cf(0xffffff, 1.0)),
             ) else {
                 let _ = rt.EndDraw(None, None);
                 return;
@@ -396,40 +519,45 @@ impl ControlPanel {
                 }
             };
 
-            let draw_switch = |x: f32, y: f32, on: bool, mini: bool| {
-                let (sw, sh, kr) = if mini { (26.0, 15.0, 5.5) } else { (32.0, 18.0, 7.0) };
-                rt.FillRoundedRectangle(&rrf(x, y, sw, sh, sh * 0.5), if on { &b_grn } else { &b_track });
-                let kx = if on { x + sw - kr - 2.0 } else { x + kr + 2.0 };
-                if let Ok(bw) = make_brush(&rt, hex_cf(0xffffff, 1.0)) {
-                    rt.FillEllipse(&el(kx, y + sh * 0.5, kr, kr), &bw);
+            let draw_mono = |txt: &str, x: f32, y: f32, w: f32, h: f32, sz: f32, bold: bool, align: TextAlign, b: &_| {
+                if let Ok(fmt) = renderer.text_format_mono(sz, bold, align) {
+                    let wt: Vec<u16> = txt.encode_utf16().collect();
+                    rt.DrawText(&wt, &fmt, &rf(x, y, w, h), b, Default::default(), Default::default());
                 }
             };
 
+            let draw_switch = |x: f32, y: f32, on: bool, mini: bool| {
+                let (sw, sh, kr) = if mini { (28.0, 16.0, 6.0) } else { (34.0, 19.0, 7.2) };
+                rt.FillRoundedRectangle(&rrf(x, y, sw, sh, sh * 0.5), if on { &b_grn } else { &b_track });
+                let kx = if on { x + sw - kr - 2.2 } else { x + kr + 2.2 };
+                rt.FillEllipse(&el(kx, y + sh * 0.5, kr, kr), &b_wht);
+            };
+
             // Shell
-            rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0), &b_panel);
-            rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, 56.0, 20.0), &b_head);
-            rt.DrawRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 20.0), &b_bd, 1.0, None);
-            rt.FillRectangle(&rf(1.0, 56.0, PANEL_W - 2.0, 0.8), &b_bd);
+            rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 22.0), &b_panel);
+            rt.FillRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, 64.0, 22.0), &b_head);
+            rt.DrawRoundedRectangle(&rrf(0.5, 0.5, PANEL_W - 1.0, PANEL_H - 1.0, 22.0), &b_bd, 1.0, None);
+            rt.FillRectangle(&rf(1.0, 64.0, PANEL_W - 2.0, 0.8), &b_bd);
 
             // Header live cat avatar (click -> tab Chọn mèo)
-            rt.FillRoundedRectangle(&rrf(14.0, 10.0, 36.0, 36.0, 11.0), &b_asoft);
-            rt.DrawRoundedRectangle(&rrf(14.0, 10.0, 36.0, 36.0, 11.0), &b_bd, 0.7, None);
-            draw_style_cat(&rt, renderer, active_cat.style_idx, active_cat.pal_idx, 32.0, 42.0, 0.72, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, has_headwear(cfg.season_fx, season, holiday));
+            rt.FillRoundedRectangle(&rrf(16.0, 12.0, 40.0, 40.0, 12.0), &b_asoft);
+            rt.DrawRoundedRectangle(&rrf(16.0, 12.0, 40.0, 40.0, 12.0), &b_bd, 0.7, None);
+            draw_style_cat(&rt, renderer, active_cat.style_idx, active_cat.pal_idx, 36.0, 48.0, 0.78, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, has_headwear(cfg.season_fx, season, holiday));
             if cfg.season_fx {
                 let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
                 rt.GetTransform(&mut prev);
-                rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: 0.72 * self.scale, M22: 0.72 * self.scale, M31: 32.0 * self.scale, M32: 42.0 * self.scale, ..Default::default() });
+                rt.SetTransform(&windows::Foundation::Numerics::Matrix3x2 { M11: 0.78 * self.scale, M22: 0.78 * self.scale, M31: 36.0 * self.scale, M32: 48.0 * self.scale, ..Default::default() });
                 let mut fc = CatState::new(0, active_cat.style_idx, active_cat.pal_idx, 0.0);
                 fc.jump_y = crate::sim::FOOT_Y;
                 fc.mood = CatMood::Sit;
                 draw_seasonal_accessory(&rt, renderer, &fc, season, holiday, 0.4);
                 rt.SetTransform(&prev);
             }
-            rt.FillEllipse(&el(49.0, 45.0, 4.5, 4.5), &b_acc);
-            self.hits.push(HitRect { x: 14.0, y: 10.0, w: 36.0, h: 36.0, action: PanelAction::OpenCatsTab });
+            rt.FillEllipse(&el(55.0, 51.0, 5.0, 5.0), &b_acc);
+            self.hits.push(HitRect { x: 16.0, y: 12.0, w: 40.0, h: 40.0, action: PanelAction::OpenCatsTab });
 
             // Header title & dynamic subtitle
-            draw_text("Con Mèo Taskbar", 60.0, 11.0, 210.0, 18.0, 12.0, true, TextAlign::Left, &b_ink);
+            draw_text("Con Mèo Taskbar", 66.0, 12.0, 260.0, 24.0, 16.5, true, TextAlign::Left, &b_ink);
             let sub = if sim.meeting_mode {
                 "Chế độ Họp · Đang ẩn mèo".to_string()
             } else if cfg.season_fx {
@@ -438,31 +566,31 @@ impl ControlPanel {
             } else {
                 format!("{} bé · 15 loại mèo", cfg.cat_count)
             };
-            draw_text(&sub, 60.0, 29.0, 230.0, 15.0, 9.0, false, TextAlign::Left, &b_mut);
+            draw_text(&sub, 66.0, 36.0, 280.0, 18.0, 12.0, false, TextAlign::Left, &b_mut);
 
             // Header circular icon buttons
             let hbtns = [
-                (323.0, if dark { "☀" } else { "☾" }, PanelAction::ToggleTheme),
-                (355.0, "↻", PanelAction::CheckUpdate),
-                (387.0, "×", PanelAction::Close),
+                (376.0, if dark { "☀" } else { "☾" }, PanelAction::ToggleTheme),
+                (412.0, "↻", PanelAction::CheckUpdate),
+                (448.0, "×", PanelAction::Close),
             ];
             for (bx, lbl, act) in hbtns {
-                rt.FillEllipse(&el(bx + 13.5, 28.0, 13.5, 13.5), &b_card);
-                rt.DrawEllipse(&el(bx + 13.5, 28.0, 13.5, 13.5), &b_bd, 0.7, None);
-                draw_text(lbl, bx, 14.5, 27.0, 27.0, 12.0, true, TextAlign::Center, &b_ink);
-                self.hits.push(HitRect { x: bx, y: 14.5, w: 27.0, h: 27.0, action: act });
+                rt.FillEllipse(&el(bx + 16.0, 32.0, 16.0, 16.0), &b_card);
+                rt.DrawEllipse(&el(bx + 16.0, 32.0, 16.0, 16.0), &b_bd, 0.7, None);
+                draw_text(lbl, bx, 16.0, 32.0, 32.0, 15.0, true, TextAlign::Center, &b_ink);
+                self.hits.push(HitRect { x: bx, y: 16.0, w: 32.0, h: 32.0, action: act });
             }
 
             // Sliding segmented 3-tab bar
-            let nav_x = 13.0f32;
-            let nav_y = 64.0f32;
-            let nav_w = PANEL_W - 26.0;
+            let nav_x = 16.0f32;
+            let nav_y = 72.0f32;
+            let nav_w = PANEL_W - 32.0;
             let tab_w = (nav_w - 6.0) / 3.0;
             if self.view_state == PanelState::Normal {
-                rt.FillRoundedRectangle(&rrf(nav_x, nav_y, nav_w, 32.0, 11.0), &b_track);
-                rt.DrawRoundedRectangle(&rrf(nav_x, nav_y, nav_w, 32.0, 11.0), &b_bd, 0.6, None);
+                rt.FillRoundedRectangle(&rrf(nav_x, nav_y, nav_w, 38.0, 12.0), &b_track);
+                rt.DrawRoundedRectangle(&rrf(nav_x, nav_y, nav_w, 38.0, 12.0), &b_bd, 0.6, None);
                 let thumb_x = nav_x + 3.0 + self.thumb_pos * tab_w;
-                rt.FillRoundedRectangle(&rrf(thumb_x, nav_y + 3.0, tab_w, 26.0, 8.5), &b_elev);
+                rt.FillRoundedRectangle(&rrf(thumb_x, nav_y + 3.0, tab_w, 32.0, 10.0), &b_elev);
 
                 let tabs = [
                     (0, "Điều khiển", PanelTab::Ctrl),
@@ -472,101 +600,99 @@ impl ControlPanel {
                 for (i, label, tb) in tabs {
                     let tx = nav_x + 3.0 + (i as f32) * tab_w;
                     let active = self.tab == tb;
-                    draw_text(label, tx, nav_y + 3.0, tab_w, 26.0, 10.0, active, TextAlign::Center, if active { &b_ink } else { &b_mut });
+                    draw_text(label, tx, nav_y + 3.0, tab_w, 32.0, 13.0, active, TextAlign::Center, if active { &b_ink } else { &b_mut });
                     if tb == PanelTab::Rem && (sim.cd_running || sim.eye_running) {
-                        rt.FillEllipse(&el(tx + tab_w - 22.0, nav_y + 16.0, 2.5, 2.5), &b_acc);
+                        rt.FillEllipse(&el(tx + tab_w - 20.0, nav_y + 19.0, 3.0, 3.0), &b_acc);
                     }
-                    self.hits.push(HitRect { x: tx, y: nav_y, w: tab_w, h: 32.0, action: PanelAction::SelectTab(tb) });
+                    self.hits.push(HitRect { x: tx, y: nav_y, w: tab_w, h: 38.0, action: PanelAction::SelectTab(tb) });
                 }
             }
 
-            // Content body area (y = 104..432)
+            // Content body area (y = 118..513)
             match self.view_state {
                 PanelState::Normal => match self.tab {
                     PanelTab::Ctrl => {
                         // Group 1: Hero cat count + slots + fur swatches
-                        rt.FillRoundedRectangle(&rrf(13.0, 105.0, PANEL_W - 26.0, 74.0, 14.0), &b_card);
-                        rt.DrawRoundedRectangle(&rrf(13.0, 105.0, PANEL_W - 26.0, 74.0, 14.0), &b_bd, 0.7, None);
-                        rt.FillRectangle(&rf(22.0, 142.0, PANEL_W - 44.0, 0.7), &b_bd);
+                        rt.FillRoundedRectangle(&rrf(16.0, 118.0, PANEL_W - 32.0, 88.0, 16.0), &b_card);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 118.0, PANEL_W - 32.0, 88.0, 16.0), &b_bd, 0.7, None);
+                        rt.FillRectangle(&rf(26.0, 162.0, PANEL_W - 52.0, 0.7), &b_bd);
 
-                        draw_text("Số bé trên taskbar", 23.0, 110.0, 120.0, 14.0, 9.2, false, TextAlign::Left, &b_mut);
+                        draw_text("Số bé trên taskbar", 26.0, 123.0, 180.0, 16.0, 11.0, false, TextAlign::Left, &b_mut);
                         let summary = if cfg.cat_count > 1 {
                             format!("Đang chỉnh: Bé {} ({})", cfg.selected_slot + 1, st.name)
                         } else {
                             format!("{} · {}", st.name, st.pals[active_cat.pal_idx].name)
                         };
-                        draw_text(&summary, 23.0, 123.0, 175.0, 16.0, 9.4, true, TextAlign::Left, &b_ink);
+                        draw_text(&summary, 26.0, 140.0, 200.0, 19.0, 11.8, true, TextAlign::Left, &b_ink);
                         if cfg.cat_count > 1 {
                             for i in 0..cfg.cat_count {
-                                let sx = 198.0 + (i as f32) * 30.0;
+                                let sx = 228.0 + (i as f32) * 33.0;
                                 let sel = i == cfg.selected_slot;
-                                rt.FillRoundedRectangle(&rrf(sx, 110.0, 27.0, 15.0, 7.5), if sel { &b_acc } else { &b_track });
-                                draw_text(&format!("B{}", i + 1), sx, 110.0, 27.0, 15.0, 7.6, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
-                                self.hits.push(HitRect { x: sx, y: 110.0, w: 27.0, h: 15.0, action: PanelAction::SelectSlot(i) });
+                                rt.FillRoundedRectangle(&rrf(sx, 123.0, 29.0, 18.0, 9.0), if sel { &b_acc } else { &b_track });
+                                draw_text(&format!("B{}", i + 1), sx, 123.0, 29.0, 18.0, 10.2, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
+                                self.hits.push(HitRect { x: sx, y: 123.0, w: 29.0, h: 18.0, action: PanelAction::SelectSlot(i) });
                             }
                         }
 
                         // Count mini-seg
-                        rt.FillRoundedRectangle(&rrf(288.0, 113.0, 116.0, 23.0, 8.0), &b_track);
+                        rt.FillRoundedRectangle(&rrf(334.0, 127.0, 136.0, 26.0, 9.0), &b_track);
                         for i in 0..3 {
                             let n = i + 1;
-                            let bx = 290.0 + (i as f32) * 37.3;
+                            let bx = 336.0 + (i as f32) * 44.0;
                             let act = cfg.cat_count == n;
                             if act {
-                                rt.FillRoundedRectangle(&rrf(bx, 115.0, 37.0, 19.0, 6.0), &b_elev);
+                                rt.FillRoundedRectangle(&rrf(bx, 129.0, 44.0, 22.0, 7.0), &b_elev);
                             }
-                            draw_text(&format!("{n} bé"), bx, 115.0, 37.0, 19.0, 8.8, act, TextAlign::Center, if act { &b_ink } else { &b_mut });
-                            self.hits.push(HitRect { x: bx, y: 113.0, w: 37.0, h: 23.0, action: PanelAction::SetCatCount(n) });
+                            draw_text(&format!("{n} bé"), bx, 129.0, 44.0, 22.0, 11.2, act, TextAlign::Center, if act { &b_ink } else { &b_mut });
+                            self.hits.push(HitRect { x: bx, y: 127.0, w: 44.0, h: 26.0, action: PanelAction::SetCatCount(n) });
                         }
 
                         // Swatches row
-                        draw_text(&format!("Màu lông ({})", st.name), 23.0, 146.0, 190.0, 14.0, 9.0, false, TextAlign::Left, &b_mut);
-                        draw_text(st.pals[active_cat.pal_idx].name, 23.0, 159.0, 190.0, 15.0, 9.4, true, TextAlign::Left, &b_ink);
+                        draw_text(&format!("Màu lông ({})", st.name), 26.0, 167.0, 220.0, 16.0, 11.0, false, TextAlign::Left, &b_mut);
+                        draw_text(st.pals[active_cat.pal_idx].name, 26.0, 184.0, 220.0, 19.0, 12.0, true, TextAlign::Left, &b_ink);
                         for (i, pal) in st.pals.iter().enumerate() {
-                            let cx = 290.0 + (i as f32) * 26.0;
-                            let cy = 160.5;
+                            let cx = 342.0 + (i as f32) * 28.0;
+                            let cy = 184.0;
                             if let Ok(pb) = make_brush(&rt, cf(pal.a)) {
                                 if i == active_cat.pal_idx {
-                                    rt.FillEllipse(&el(cx, cy, 11.8, 11.8), &b_acc);
-                                    rt.FillEllipse(&el(cx, cy, 10.2, 10.2), &b_elev);
+                                    rt.FillEllipse(&el(cx, cy, 13.0, 13.0), &b_acc);
+                                    rt.FillEllipse(&el(cx, cy, 11.2, 11.2), &b_elev);
                                 }
-                                rt.FillEllipse(&el(cx, cy, 8.8, 8.8), &pb);
+                                rt.FillEllipse(&el(cx, cy, 9.6, 9.6), &pb);
                             }
-                            self.hits.push(HitRect { x: cx - 11.0, y: cy - 11.0, w: 22.0, h: 22.0, action: PanelAction::SelectPalette(i) });
+                            self.hits.push(HitRect { x: cx - 13.0, y: cy - 13.0, w: 26.0, h: 26.0, action: PanelAction::SelectPalette(i) });
                         }
 
                         // Group 2: Speed slider + 4 mouse modes
-                        rt.FillRoundedRectangle(&rrf(13.0, 185.0, PANEL_W - 26.0, 62.0, 14.0), &b_card);
-                        rt.DrawRoundedRectangle(&rrf(13.0, 185.0, PANEL_W - 26.0, 62.0, 14.0), &b_bd, 0.7, None);
-                        draw_text("Tốc độ chạy", 23.0, 193.0, 120.0, 18.0, 9.4, false, TextAlign::Left, &b_mut);
+                        rt.FillRoundedRectangle(&rrf(16.0, 214.0, PANEL_W - 32.0, 74.0, 16.0), &b_card);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 214.0, PANEL_W - 32.0, 74.0, 16.0), &b_bd, 0.7, None);
+                        draw_text("Tốc độ chạy", 26.0, 221.0, 130.0, 24.0, 12.0, false, TextAlign::Left, &b_mut);
                         let pct = ((cfg.speed - 0.5) / (2.4 - 0.5)).clamp(0.0, 1.0);
-                        rt.FillRoundedRectangle(&rrf(186.0, 199.0, 180.0, 6.0, 3.0), &b_track);
-                        rt.FillRoundedRectangle(&rrf(186.0, 199.0, (180.0 * pct).max(6.0), 6.0, 3.0), &b_acc);
-                        let kx = 186.0 + 180.0 * pct;
-                        if let Ok(bw) = make_brush(&rt, hex_cf(0xffffff, 1.0)) {
-                            rt.FillEllipse(&el(kx, 202.0, 7.5, 7.5), &bw);
-                            rt.DrawEllipse(&el(kx, 202.0, 7.5, 7.5), &b_bd, 0.8, None);
-                        }
-                        self.hits.push(HitRect { x: 180.0, y: 190.0, w: 192.0, h: 24.0, action: PanelAction::SetSpeed(cfg.speed) });
-                        draw_text(&format!("{:.1}×", cfg.speed), 370.0, 192.0, 34.0, 20.0, 9.6, true, TextAlign::Right, &b_acc);
-                        self.hits.push(HitRect { x: 370.0, y: 190.0, w: 36.0, h: 22.0, action: PanelAction::ResetSpeed });
+                        rt.FillRoundedRectangle(&rrf(164.0, 230.0, 250.0, 6.0, 3.0), &b_track);
+                        rt.FillRoundedRectangle(&rrf(164.0, 230.0, (250.0 * pct).max(6.0), 6.0, 3.0), &b_acc);
+                        let kx = 164.0 + 250.0 * pct;
+                        rt.FillEllipse(&el(kx, 233.0, 8.5, 8.5), &b_wht);
+                        rt.DrawEllipse(&el(kx, 233.0, 8.5, 8.5), &b_bd, 0.8, None);
+                        self.hits.push(HitRect { x: 156.0, y: 219.0, w: 266.0, h: 28.0, action: PanelAction::SetSpeed(cfg.speed) });
+                        draw_mono(&format!("{:.1}×", cfg.speed), 420.0, 221.0, 48.0, 24.0, 12.5, true, TextAlign::Right, &b_acc);
+                        self.hits.push(HitRect { x: 418.0, y: 219.0, w: 52.0, h: 28.0, action: PanelAction::ResetSpeed });
 
-                        rt.FillRoundedRectangle(&rrf(23.0, 217.0, PANEL_W - 46.0, 24.0, 8.0), &b_track);
+                        rt.FillRoundedRectangle(&rrf(26.0, 252.0, PANEL_W - 52.0, 28.0, 9.0), &b_track);
                         let mmodes = [
                             (MouseMode::Normal, "Bình thường"),
                             (MouseMode::Chase, "Đuổi chuột"),
                             (MouseMode::Avoid, "Né chuột"),
                             (MouseMode::Through, "Xuyên chuột"),
                         ];
-                        let mw = (PANEL_W - 50.0) / 4.0;
+                        let mw = (PANEL_W - 56.0) / 4.0;
                         for (i, (mm, lbl)) in mmodes.iter().enumerate() {
-                            let mx = 25.0 + (i as f32) * mw;
+                            let mx = 28.0 + (i as f32) * mw;
                             let act = cfg.mouse_mode == *mm;
                             if act {
-                                rt.FillRoundedRectangle(&rrf(mx, 219.0, mw, 20.0, 6.0), &b_elev);
+                                rt.FillRoundedRectangle(&rrf(mx, 254.0, mw, 24.0, 7.0), &b_elev);
                             }
-                            draw_text(lbl, mx, 219.0, mw, 20.0, 8.5, act, TextAlign::Center, if act { &b_ink } else { &b_mut });
-                            self.hits.push(HitRect { x: mx, y: 217.0, w: mw, h: 24.0, action: PanelAction::SetMouseMode(*mm) });
+                            draw_text(lbl, mx, 254.0, mw, 24.0, 11.0, act, TextAlign::Center, if act { &b_ink } else { &b_mut });
+                            self.hits.push(HitRect { x: mx, y: 252.0, w: mw, h: 28.0, action: PanelAction::SetMouseMode(*mm) });
                         }
 
                         // 4 Quick Action Tiles
@@ -577,317 +703,314 @@ impl ControlPanel {
                             (hol_lbl, accent, PanelAction::DropHoliday, false),
                             ("Họp", 0xf59e0b, PanelAction::ToggleMeeting, sim.meeting_mode),
                         ];
-                        let qgap = 6.0f32;
-                        let qw = (PANEL_W - 26.0 - 3.0 * qgap) / 4.0;
+                        let qgap = 8.0f32;
+                        let qw = (PANEL_W - 32.0 - 3.0 * qgap) / 4.0;
                         for (i, (lbl, col, act, active)) in tiles.into_iter().enumerate() {
-                            let qx = 13.0 + (i as f32) * (qw + qgap);
-                            let qy = 253.0;
+                            let qx = 16.0 + (i as f32) * (qw + qgap);
+                            let qy = 296.0;
                             if active {
                                 if let Ok(wb) = make_brush(&rt, hex_cf(0xf59e0b, 0.22)) {
-                                    rt.FillRoundedRectangle(&rrf(qx, qy, qw, 44.0, 13.0), &wb);
+                                    rt.FillRoundedRectangle(&rrf(qx, qy, qw, 54.0, 14.0), &wb);
                                 }
                                 if let Ok(ws) = make_brush(&rt, warn) {
-                                    rt.DrawRoundedRectangle(&rrf(qx, qy, qw, 44.0, 13.0), &ws, 0.9, None);
+                                    rt.DrawRoundedRectangle(&rrf(qx, qy, qw, 54.0, 14.0), &ws, 0.9, None);
                                 }
                             } else {
-                                rt.FillRoundedRectangle(&rrf(qx, qy, qw, 44.0, 13.0), &b_card);
-                                rt.DrawRoundedRectangle(&rrf(qx, qy, qw, 44.0, 13.0), &b_bd, 0.7, None);
+                                rt.FillRoundedRectangle(&rrf(qx, qy, qw, 54.0, 14.0), &b_card);
+                                rt.DrawRoundedRectangle(&rrf(qx, qy, qw, 54.0, 14.0), &b_bd, 0.7, None);
                             }
                             if let Ok(ib) = make_brush(&rt, hex_cf(col, 0.22)) {
-                                rt.FillRoundedRectangle(&rrf(qx + qw * 0.5 - 12.0, qy + 6.0, 24.0, 21.0, 7.0), &ib);
+                                rt.FillRoundedRectangle(&rrf(qx + qw * 0.5 - 14.0, qy + 7.0, 28.0, 24.0, 8.0), &ib);
                             }
                             if let Ok(ic) = make_brush(&rt, hex_cf(col, 1.0)) {
                                 let cx = qx + qw * 0.5;
-                                let cy = qy + 16.5;
+                                let cy = qy + 19.0;
                                 match i {
                                     0 => {
-                                        // Mini fish icon
-                                        rt.FillEllipse(&el(cx + 1.0, cy, 4.6, 2.7), &ic);
-                                        rt.DrawLine(crate::renderer::pt(cx - 3.6, cy), crate::renderer::pt(cx - 6.6, cy - 2.6), &ic, 1.4, &renderer.stroke_round);
-                                        rt.DrawLine(crate::renderer::pt(cx - 3.6, cy), crate::renderer::pt(cx - 6.6, cy + 2.6), &ic, 1.4, &renderer.stroke_round);
+                                        rt.FillEllipse(&el(cx + 1.0, cy, 5.2, 3.0), &ic);
+                                        rt.DrawLine(crate::renderer::pt(cx - 4.0, cy), crate::renderer::pt(cx - 7.4, cy - 2.9), &ic, 1.5, &renderer.stroke_round);
+                                        rt.DrawLine(crate::renderer::pt(cx - 4.0, cy), crate::renderer::pt(cx - 7.4, cy + 2.9), &ic, 1.5, &renderer.stroke_round);
                                         if let Ok(eye) = make_brush(&rt, hex_cf(0x0f172a, 1.0)) {
-                                            rt.FillEllipse(&el(cx + 3.2, cy - 0.6, 0.8, 0.8), &eye);
+                                            rt.FillEllipse(&el(cx + 3.6, cy - 0.6, 0.9, 0.9), &eye);
                                         }
                                     }
                                     1 => {
-                                        // Mini yarn ball with thread
-                                        rt.FillEllipse(&el(cx, cy, 4.3, 4.3), &ic);
+                                        rt.FillEllipse(&el(cx, cy, 4.8, 4.8), &ic);
                                         if let Ok(wht) = make_brush(&rt, hex_cf(0xffffff, 0.78)) {
-                                            rt.DrawLine(crate::renderer::pt(cx - 2.6, cy - 1.5), crate::renderer::pt(cx + 2.6, cy + 1.5), &wht, 1.0, &renderer.stroke_round);
-                                            rt.DrawLine(crate::renderer::pt(cx - 1.2, cy - 3.0), crate::renderer::pt(cx + 2.2, cy - 0.6), &wht, 0.9, &renderer.stroke_round);
+                                            rt.DrawLine(crate::renderer::pt(cx - 2.8, cy - 1.7), crate::renderer::pt(cx + 2.8, cy + 1.7), &wht, 1.1, &renderer.stroke_round);
+                                            rt.DrawLine(crate::renderer::pt(cx - 1.4, cy - 3.3), crate::renderer::pt(cx + 2.4, cy - 0.7), &wht, 1.0, &renderer.stroke_round);
                                         }
-                                        rt.DrawLine(crate::renderer::pt(cx + 3.6, cy + 2.5), crate::renderer::pt(cx + 6.4, cy + 3.5), &ic, 1.1, &renderer.stroke_round);
+                                        rt.DrawLine(crate::renderer::pt(cx + 4.0, cy + 2.8), crate::renderer::pt(cx + 7.2, cy + 3.9), &ic, 1.2, &renderer.stroke_round);
                                     }
                                     2 => {
-                                        // Mini gift box with ribbon
-                                        rt.FillRoundedRectangle(&rrf(cx - 4.4, cy - 3.6, 8.8, 7.8, 1.4), &ic);
+                                        rt.FillRoundedRectangle(&rrf(cx - 5.0, cy - 4.2, 10.0, 8.8, 1.6), &ic);
                                         if let Ok(rib) = make_brush(&rt, hex_cf(0xfacc15, 1.0)) {
-                                            rt.FillRectangle(&rf(cx - 0.8, cy - 3.6, 1.6, 7.8), &rib);
-                                            rt.FillRectangle(&rf(cx - 4.4, cy - 0.6, 8.8, 1.5), &rib);
+                                            rt.FillRectangle(&rf(cx - 0.9, cy - 4.2, 1.8, 8.8), &rib);
+                                            rt.FillRectangle(&rf(cx - 5.0, cy - 0.7, 10.0, 1.6), &rib);
                                         }
                                     }
                                     _ => {
-                                        // Mini eye icon (Meeting mode)
-                                        rt.DrawEllipse(&el(cx, cy, 5.2, 3.0), &ic, 1.2, None);
-                                        rt.FillEllipse(&el(cx, cy, 1.8, 1.8), &ic);
+                                        rt.DrawEllipse(&el(cx, cy, 5.8, 3.4), &ic, 1.3, None);
+                                        rt.FillEllipse(&el(cx, cy, 2.0, 2.0), &ic);
                                         if active {
-                                            rt.DrawLine(crate::renderer::pt(cx - 4.8, cy + 3.2), crate::renderer::pt(cx + 4.8, cy - 3.2), &ic, 1.3, &renderer.stroke_round);
+                                            rt.DrawLine(crate::renderer::pt(cx - 5.4, cy + 3.6), crate::renderer::pt(cx + 5.4, cy - 3.6), &ic, 1.4, &renderer.stroke_round);
                                         }
                                     }
                                 }
                             }
-                            draw_text(lbl, qx, qy + 28.0, qw, 13.0, 8.6, true, TextAlign::Center, if active { &b_ink } else { &b_mut });
-                            self.hits.push(HitRect { x: qx, y: qy, w: qw, h: 44.0, action: act });
+                            draw_text(lbl, qx, qy + 33.0, qw, 18.0, 11.5, true, TextAlign::Center, if active { &b_ink } else { &b_mut });
+                            self.hits.push(HitRect { x: qx, y: qy, w: qw, h: 54.0, action: act });
                         }
 
                         // 7 Toggle Switches
-                        let tw = (PANEL_W - 26.0 - 5.0) / 2.0;
+                        let tw = (PANEL_W - 32.0 - 8.0) / 2.0;
                         let toggles = [
-                            (13.0, 303.0, tw, "Xuyên app giữa", cfg.cross_apps, PanelAction::ToggleCrossApps),
-                            (13.0 + tw + 5.0, 303.0, tw, "Tiết kiệm 30 FPS", cfg.eco_30fps, PanelAction::ToggleEco),
-                            (13.0, 333.0, tw, "Tắt chuyển động", cfg.is_static, PanelAction::ToggleStatic),
-                            (13.0 + tw + 5.0, 333.0, tw, "Phản ứng CPU", cfg.react_cpu, PanelAction::ToggleCpu),
-                            (13.0, 363.0, tw, "Ngủ ban đêm", cfg.react_night, PanelAction::ToggleNight),
-                            (13.0 + tw + 5.0, 363.0, tw, "Tự mở (không UAC)", cfg.autostart, PanelAction::ToggleAutostart),
-                            (13.0, 393.0, PANEL_W - 26.0, "Hiệu ứng mùa, nền đất & phụ kiện", cfg.season_fx, PanelAction::ToggleSeasonFx),
+                            (16.0, 358.0, tw, "Xuyên app giữa", cfg.cross_apps, PanelAction::ToggleCrossApps),
+                            (16.0 + tw + 8.0, 358.0, tw, "Tiết kiệm 30 FPS", cfg.eco_30fps, PanelAction::ToggleEco),
+                            (16.0, 391.0, tw, "Tắt chuyển động", cfg.is_static, PanelAction::ToggleStatic),
+                            (16.0 + tw + 8.0, 391.0, tw, "Phản ứng CPU", cfg.react_cpu, PanelAction::ToggleCpu),
+                            (16.0, 424.0, tw, "Ngủ ban đêm", cfg.react_night, PanelAction::ToggleNight),
+                            (16.0 + tw + 8.0, 424.0, tw, "Tự mở (không UAC)", cfg.autostart, PanelAction::ToggleAutostart),
+                            (16.0, 457.0, PANEL_W - 32.0, "Hiệu ứng mùa, nền đất & phụ kiện", cfg.season_fx, PanelAction::ToggleSeasonFx),
                         ];
                         for (tx, ty, w, lbl, on, act) in toggles {
-                            rt.FillRoundedRectangle(&rrf(tx, ty, w, 25.0, 10.0), &b_card);
-                            rt.DrawRoundedRectangle(&rrf(tx, ty, w, 25.0, 10.0), &b_bd, 0.6, None);
-                            draw_text(lbl, tx + 9.0, ty, w - 50.0, 25.0, 8.8, on, TextAlign::Left, if on { &b_ink } else { &b_mut });
-                            draw_switch(tx + w - 40.0, ty + 3.5, on, false);
-                            self.hits.push(HitRect { x: tx, y: ty, w, h: 25.0, action: act });
+                            rt.FillRoundedRectangle(&rrf(tx, ty, w, 29.0, 11.0), &b_card);
+                            rt.DrawRoundedRectangle(&rrf(tx, ty, w, 29.0, 11.0), &b_bd, 0.6, None);
+                            draw_text(lbl, tx + 12.0, ty, w - 58.0, 29.0, 11.5, on, TextAlign::Left, if on { &b_ink } else { &b_mut });
+                            draw_switch(tx + w - 44.0, ty + 5.0, on, false);
+                            self.hits.push(HitRect { x: tx, y: ty, w, h: 29.0, action: act });
                         }
 
                         // Status Pill + clickable Season Pill
-                        rt.FillRoundedRectangle(&rrf(13.0, 422.0, PANEL_W - 26.0, 15.0, 7.5), &b_card);
-                        rt.FillEllipse(&el(21.0, 429.5, 2.8, 2.8), &b_grn);
+                        rt.FillRoundedRectangle(&rrf(16.0, 492.0, PANEL_W - 32.0, 21.0, 10.5), &b_card);
+                        rt.FillEllipse(&el(26.0, 502.5, 3.2, 3.2), &b_grn);
                         let gtxt = if sim.gaps.len() >= 2 {
                             format!("{} vùng trống · {}", sim.gaps.len(), if cfg.cross_apps { "Chạy xuyên" } else { "Giữ 1 vùng" })
                         } else {
                             "1 vùng trống".to_string()
                         };
-                        draw_text(&gtxt, 28.0, 422.0, 190.0, 15.0, 8.2, false, TextAlign::Left, &b_mut);
+                        draw_text(&gtxt, 35.0, 492.0, 220.0, 21.0, 10.8, false, TextAlign::Left, &b_mut);
                         let slbl = season_display_label(cfg.season_fx, season, holiday);
-                        draw_text(&slbl, 220.0, 422.0, 186.0, 15.0, 8.2, true, TextAlign::Right, &b_acc);
-                        self.hits.push(HitRect { x: 220.0, y: 420.0, w: 194.0, h: 19.0, action: PanelAction::CycleSeason });
+                        draw_text(&slbl, 255.0, 492.0, 214.0, 21.0, 10.8, true, TextAlign::Right, &b_acc);
+                        self.hits.push(HitRect { x: 255.0, y: 490.0, w: 225.0, h: 25.0, action: PanelAction::CycleSeason });
                     }
                     PanelTab::Cats => {
-                        draw_text(&format!("Gán cho: Bé {} · {}", cfg.selected_slot + 1, st.name), 15.0, 104.0, 220.0, 20.0, 9.2, true, TextAlign::Left, &b_acc);
+                        draw_text(&format!("Gán cho: Bé {} · {}", cfg.selected_slot + 1, st.name), 16.0, 118.0, 290.0, 26.0, 12.5, true, TextAlign::Left, &b_acc);
                         for i in 0..cfg.cat_count {
-                            let sx = 282.0 + (i as f32) * 44.0;
+                            let sx = 318.0 + (i as f32) * 56.0;
                             let sel = i == cfg.selected_slot;
-                            rt.FillRoundedRectangle(&rrf(sx, 104.0, 40.0, 20.0, 10.0), if sel { &b_acc } else { &b_card });
-                            draw_text(&format!("Bé {}", i + 1), sx, 104.0, 40.0, 20.0, 8.6, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
-                            self.hits.push(HitRect { x: sx, y: 104.0, w: 40.0, h: 20.0, action: PanelAction::SelectSlot(i) });
+                            rt.FillRoundedRectangle(&rrf(sx, 119.0, 50.0, 24.0, 12.0), if sel { &b_acc } else { &b_card });
+                            draw_text(&format!("Bé {}", i + 1), sx, 119.0, 50.0, 24.0, 11.0, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
+                            self.hits.push(HitRect { x: sx, y: 119.0, w: 50.0, h: 24.0, action: PanelAction::SelectSlot(i) });
                         }
                         // 5×3 grid of all 15 cat styles
-                        let gap = 5.0f32;
-                        let cell_w = (PANEL_W - 26.0 - 4.0 * gap) / 5.0;
-                        let cell_h = 84.0f32;
+                        let gap = 6.0f32;
+                        let cell_w = (PANEL_W - 32.0 - 4.0 * gap) / 5.0;
+                        let cell_h = 100.0f32;
                         for (i, s) in STYLES.iter().enumerate() {
                             let col = i % 5;
                             let row = i / 5;
-                            let cx = 13.0 + (col as f32) * (cell_w + gap);
-                            let cy = 130.0 + (row as f32) * (cell_h + gap);
+                            let cx = 16.0 + (col as f32) * (cell_w + gap);
+                            let cy = 152.0 + (row as f32) * (cell_h + gap);
                             let sel = i == active_cat.style_idx;
-                            rt.FillRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 12.0), if sel { &b_asoft } else { &b_card });
-                            rt.DrawRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 12.0), if sel { &b_acc } else { &b_bd }, if sel { 1.5 } else { 0.7 }, None);
-                            draw_text(&format!("{:02}", i + 1), cx + 5.0, cy + 3.0, 20.0, 12.0, 7.2, true, TextAlign::Left, &b_mut);
+                            rt.FillRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 13.0), if sel { &b_asoft } else { &b_card });
+                            rt.DrawRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 13.0), if sel { &b_acc } else { &b_bd }, if sel { 1.6 } else { 0.7 }, None);
+                            draw_mono(&format!("{:02}", i + 1), cx + 6.0, cy + 4.0, 24.0, 15.0, 10.0, true, TextAlign::Left, &b_mut);
                             if sel {
-                                rt.FillEllipse(&el(cx + cell_w - 9.0, cy + 9.0, 6.0, 6.0), &b_acc);
-                                draw_text("✓", cx + cell_w - 15.0, cy + 3.0, 12.0, 12.0, 7.4, true, TextAlign::Center, &b_afg);
+                                rt.FillEllipse(&el(cx + cell_w - 11.0, cy + 11.0, 7.0, 7.0), &b_acc);
+                                draw_text("✓", cx + cell_w - 18.0, cy + 4.0, 14.0, 14.0, 9.5, true, TextAlign::Center, &b_afg);
                             }
-                            draw_style_cat(&rt, renderer, i, 0, cx + cell_w * 0.5, cy + 61.0, 0.85, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, false);
-                            draw_text(s.name, cx + 2.0, cy + 66.0, cell_w - 4.0, 15.0, 7.6, sel, TextAlign::Center, if sel { &b_ink } else { &b_mut });
+                            draw_style_cat(&rt, renderer, i, 0, cx + cell_w * 0.5, cy + 72.0, 0.96, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, false);
+                            draw_text(s.name, cx + 2.0, cy + 77.0, cell_w - 4.0, 19.0, 11.0, sel, TextAlign::Center, if sel { &b_ink } else { &b_mut });
                             self.hits.push(HitRect { x: cx, y: cy, w: cell_w, h: cell_h, action: PanelAction::SelectStyle(i) });
                         }
                         // Bottom color bar
-                        rt.FillRoundedRectangle(&rrf(13.0, 398.0, PANEL_W - 26.0, 32.0, 11.0), &b_card);
-                        rt.DrawRoundedRectangle(&rrf(13.0, 398.0, PANEL_W - 26.0, 32.0, 11.0), &b_bd, 0.7, None);
-                        draw_text(&format!("Màu lông: {}", st.pals[active_cat.pal_idx].name), 22.0, 398.0, 200.0, 32.0, 9.0, true, TextAlign::Left, &b_ink);
+                        rt.FillRoundedRectangle(&rrf(16.0, 472.0, PANEL_W - 32.0, 38.0, 12.0), &b_card);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 472.0, PANEL_W - 32.0, 38.0, 12.0), &b_bd, 0.7, None);
+                        draw_text(&format!("Màu lông: {}", st.pals[active_cat.pal_idx].name), 28.0, 472.0, 260.0, 38.0, 12.2, true, TextAlign::Left, &b_ink);
                         for (i, pal) in st.pals.iter().enumerate() {
-                            let sx = 290.0 + (i as f32) * 26.0;
-                            let sy = 414.0;
+                            let sx = 344.0 + (i as f32) * 28.0;
+                            let sy = 491.0;
                             if let Ok(pb) = make_brush(&rt, cf(pal.a)) {
                                 if i == active_cat.pal_idx {
-                                    rt.FillEllipse(&el(sx, sy, 11.5, 11.5), &b_acc);
-                                    rt.FillEllipse(&el(sx, sy, 9.8, 9.8), &b_elev);
+                                    rt.FillEllipse(&el(sx, sy, 13.0, 13.0), &b_acc);
+                                    rt.FillEllipse(&el(sx, sy, 11.0, 11.0), &b_elev);
                                 }
-                                rt.FillEllipse(&el(sx, sy, 8.4, 8.4), &pb);
+                                rt.FillEllipse(&el(sx, sy, 9.4, 9.4), &pb);
                             }
-                            self.hits.push(HitRect { x: sx - 11.0, y: sy - 11.0, w: 22.0, h: 22.0, action: PanelAction::SelectPalette(i) });
+                            self.hits.push(HitRect { x: sx - 13.0, y: sy - 13.0, w: 26.0, h: 26.0, action: PanelAction::SelectPalette(i) });
                         }
                     }
                     PanelTab::Rem => {
                         let cfg_cd_sec = ((cfg.countdown_hours as u32) * 3600 + (cfg.countdown_mins as u32) * 60).max(60);
                         // Countdown card (left)
-                        let cw = 228.0f32;
-                        rt.FillRoundedRectangle(&rrf(13.0, 105.0, cw, 92.0, 13.0), if sim.cd_running { &b_asoft } else { &b_card });
-                        rt.DrawRoundedRectangle(&rrf(13.0, 105.0, cw, 92.0, 13.0), if sim.cd_running { &b_acc } else { &b_bd }, 0.8, None);
-                        draw_text("Đếm ngược", 22.0, 110.0, 100.0, 14.0, 8.6, false, TextAlign::Left, &b_mut);
+                        let cw = 264.0f32;
+                        rt.FillRoundedRectangle(&rrf(16.0, 118.0, cw, 116.0, 15.0), if sim.cd_running { &b_asoft } else { &b_card });
+                        rt.DrawRoundedRectangle(&rrf(16.0, 118.0, cw, 116.0, 15.0), if sim.cd_running { &b_acc } else { &b_bd }, 0.8, None);
+                        draw_text("Đếm ngược", 26.0, 124.0, 120.0, 18.0, 11.5, false, TextAlign::Left, &b_mut);
                         let cd_st = if sim.cd_running { "Đang chạy" } else if sim.cd_sec < cfg_cd_sec { "Tạm dừng" } else { "Sẵn sàng" };
-                        draw_text(cd_st, 128.0, 110.0, 104.0, 14.0, 8.4, sim.cd_running, TextAlign::Right, if sim.cd_running { &b_grn } else { &b_mut });
-                        draw_text(&fmt_hms(sim.cd_sec), 22.0, 124.0, 180.0, 22.0, 15.0, true, TextAlign::Left, &b_ink);
+                        draw_text(cd_st, 150.0, 124.0, 120.0, 18.0, 11.2, sim.cd_running, TextAlign::Right, if sim.cd_running { &b_grn } else { &b_mut });
+                        draw_mono(&fmt_hms(sim.cd_sec), 26.0, 142.0, 240.0, 28.0, 20.0, true, TextAlign::Left, &b_ink);
 
                         // Hours / mins steppers + presets
                         let mut draw_step = |x: f32, val: String, dec: PanelAction, inc: PanelAction| {
-                            rt.FillRoundedRectangle(&rrf(x, 149.0, 52.0, 18.0, 6.0), &b_track);
-                            draw_text("-", x, 149.0, 14.0, 18.0, 10.0, true, TextAlign::Center, &b_ink);
-                            draw_text(&val, x + 14.0, 149.0, 24.0, 18.0, 8.4, true, TextAlign::Center, &b_ink);
-                            draw_text("+", x + 38.0, 149.0, 14.0, 18.0, 10.0, true, TextAlign::Center, &b_ink);
-                            self.hits.push(HitRect { x, y: 149.0, w: 16.0, h: 18.0, action: dec });
-                            self.hits.push(HitRect { x: x + 36.0, y: 149.0, w: 16.0, h: 18.0, action: inc });
+                            rt.FillRoundedRectangle(&rrf(x, 174.0, 62.0, 23.0, 7.0), &b_track);
+                            draw_text("-", x, 174.0, 18.0, 23.0, 12.0, true, TextAlign::Center, &b_ink);
+                            draw_mono(&val, x + 18.0, 174.0, 26.0, 23.0, 10.5, true, TextAlign::Center, &b_ink);
+                            draw_text("+", x + 44.0, 174.0, 18.0, 23.0, 12.0, true, TextAlign::Center, &b_ink);
+                            self.hits.push(HitRect { x, y: 174.0, w: 19.0, h: 23.0, action: dec });
+                            self.hits.push(HitRect { x: x + 43.0, y: 174.0, w: 19.0, h: 23.0, action: inc });
                         };
-                        draw_step(22.0, format!("{}h", cfg.countdown_hours), PanelAction::CdHoursDelta(-1), PanelAction::CdHoursDelta(1));
-                        draw_step(78.0, format!("{}p", cfg.countdown_mins), PanelAction::CdMinsDelta(-1), PanelAction::CdMinsDelta(1));
+                        draw_step(26.0, format!("{}h", cfg.countdown_hours), PanelAction::CdHoursDelta(-1), PanelAction::CdHoursDelta(1));
+                        draw_step(92.0, format!("{}p", cfg.countdown_mins), PanelAction::CdMinsDelta(-1), PanelAction::CdMinsDelta(1));
                         for (i, (ph, pm, lbl)) in [(0, 5, "5p"), (0, 15, "15p"), (0, 30, "30p"), (1, 0, "1h")].into_iter().enumerate() {
-                            let px = 135.0 + (i as f32) * 25.0;
-                            rt.FillRoundedRectangle(&rrf(px, 149.0, 23.0, 18.0, 9.0), &b_elev);
-                            draw_text(lbl, px, 149.0, 23.0, 18.0, 7.6, true, TextAlign::Center, &b_mut);
-                            self.hits.push(HitRect { x: px, y: 149.0, w: 23.0, h: 18.0, action: PanelAction::CdPreset(ph, pm) });
+                            let px = 158.0 + (i as f32) * 29.0;
+                            rt.FillRoundedRectangle(&rrf(px, 174.0, 27.0, 23.0, 10.0), &b_elev);
+                            draw_text(lbl, px, 174.0, 27.0, 23.0, 10.0, true, TextAlign::Center, &b_mut);
+                            self.hits.push(HitRect { x: px, y: 174.0, w: 27.0, h: 23.0, action: PanelAction::CdPreset(ph, pm) });
                         }
                         // Countdown buttons
                         let cdbtns = [
-                            (22.0, 84.0, if sim.cd_running { "Tạm dừng" } else { "Bắt đầu" }, true, PanelAction::CdToggle),
-                            (110.0, 64.0, "Đặt lại", false, PanelAction::CdReset),
-                            (178.0, 54.0, "Test", false, PanelAction::CdTest),
+                            (26.0, 98.0, if sim.cd_running { "Tạm dừng" } else { "Bắt đầu" }, true, PanelAction::CdToggle),
+                            (130.0, 74.0, "Đặt lại", false, PanelAction::CdReset),
+                            (210.0, 60.0, "Test", false, PanelAction::CdTest),
                         ];
                         for (bx, bw, lbl, pri, act) in cdbtns {
-                            rt.FillRoundedRectangle(&rrf(bx, 171.0, bw, 20.0, 10.0), if pri { &b_acc } else { &b_elev });
-                            draw_text(lbl, bx, 171.0, bw, 20.0, 8.2, true, TextAlign::Center, if pri { &b_afg } else { &b_ink });
-                            self.hits.push(HitRect { x: bx, y: 171.0, w: bw, h: 20.0, action: act });
+                            rt.FillRoundedRectangle(&rrf(bx, 202.0, bw, 24.0, 12.0), if pri { &b_acc } else { &b_elev });
+                            draw_text(lbl, bx, 202.0, bw, 24.0, 11.0, true, TextAlign::Center, if pri { &b_afg } else { &b_ink });
+                            self.hits.push(HitRect { x: bx, y: 202.0, w: bw, h: 24.0, action: act });
                         }
                         let cd_pct = (sim.cd_sec as f32 / cfg_cd_sec as f32).clamp(0.0, 1.0);
-                        rt.FillRectangle(&rf(13.0, 194.5, cw, 2.5), &b_track);
-                        rt.FillRectangle(&rf(13.0, 194.5, cw * cd_pct, 2.5), &b_acc);
+                        rt.FillRectangle(&rf(16.0, 231.0, cw, 3.0), &b_track);
+                        rt.FillRectangle(&rf(16.0, 231.0, cw * cd_pct, 3.0), &b_acc);
 
                         // Eye break card (right)
-                        let ex = 247.0f32;
-                        let ew = 168.0f32;
-                        rt.FillRoundedRectangle(&rrf(ex, 105.0, ew, 92.0, 13.0), if sim.eye_running { &b_asoft } else { &b_card });
-                        rt.DrawRoundedRectangle(&rrf(ex, 105.0, ew, 92.0, 13.0), if sim.eye_running { &b_acc } else { &b_bd }, 0.8, None);
-                        draw_text("Nghỉ mắt 20-20-20", ex + 9.0, 110.0, 115.0, 14.0, 8.2, false, TextAlign::Left, &b_mut);
-                        draw_text(if sim.eye_running { "Chạy" } else { "Tắt" }, ex + 120.0, 110.0, 39.0, 14.0, 8.0, sim.eye_running, TextAlign::Right, if sim.eye_running { &b_grn } else { &b_mut });
-                        draw_text(&fmt_sec(sim.eye_sec), ex + 9.0, 124.0, ew - 18.0, 22.0, 15.0, true, TextAlign::Left, &b_ink);
-                        draw_text("Nhìn xa 6m trong 20s", ex + 9.0, 149.0, ew - 18.0, 16.0, 8.0, false, TextAlign::Left, &b_mut);
-                        rt.FillRoundedRectangle(&rrf(ex + 9.0, 171.0, 90.0, 20.0, 10.0), &b_acc);
-                        draw_text(if sim.eye_running { "Tạm dừng" } else { "Bắt đầu" }, ex + 9.0, 171.0, 90.0, 20.0, 8.2, true, TextAlign::Center, &b_afg);
-                        self.hits.push(HitRect { x: ex + 9.0, y: 171.0, w: 90.0, h: 20.0, action: PanelAction::EyeToggle });
-                        rt.FillRoundedRectangle(&rrf(ex + 104.0, 171.0, 55.0, 20.0, 10.0), &b_elev);
-                        draw_text("Test", ex + 104.0, 171.0, 55.0, 20.0, 8.2, true, TextAlign::Center, &b_ink);
-                        self.hits.push(HitRect { x: ex + 104.0, y: 171.0, w: 55.0, h: 20.0, action: PanelAction::EyeTest });
+                        let ex = 288.0f32;
+                        let ew = 192.0f32;
+                        rt.FillRoundedRectangle(&rrf(ex, 118.0, ew, 116.0, 15.0), if sim.eye_running { &b_asoft } else { &b_card });
+                        rt.DrawRoundedRectangle(&rrf(ex, 118.0, ew, 116.0, 15.0), if sim.eye_running { &b_acc } else { &b_bd }, 0.8, None);
+                        draw_text("Nghỉ mắt 20-20-20", ex + 10.0, 124.0, 134.0, 18.0, 11.2, false, TextAlign::Left, &b_mut);
+                        draw_text(if sim.eye_running { "Chạy" } else { "Tắt" }, ex + 142.0, 124.0, 40.0, 18.0, 10.8, sim.eye_running, TextAlign::Right, if sim.eye_running { &b_grn } else { &b_mut });
+                        draw_mono(&fmt_sec(sim.eye_sec), ex + 10.0, 142.0, ew - 20.0, 28.0, 20.0, true, TextAlign::Left, &b_ink);
+                        draw_text("Nhìn xa 6m trong 20s", ex + 10.0, 174.0, ew - 20.0, 20.0, 10.8, false, TextAlign::Left, &b_mut);
+                        rt.FillRoundedRectangle(&rrf(ex + 10.0, 202.0, 108.0, 24.0, 12.0), &b_acc);
+                        draw_text(if sim.eye_running { "Tạm dừng" } else { "Bắt đầu" }, ex + 10.0, 202.0, 108.0, 24.0, 11.0, true, TextAlign::Center, &b_afg);
+                        self.hits.push(HitRect { x: ex + 10.0, y: 202.0, w: 108.0, h: 24.0, action: PanelAction::EyeToggle });
+                        rt.FillRoundedRectangle(&rrf(ex + 124.0, 202.0, 58.0, 24.0, 12.0), &b_elev);
+                        draw_text("Test", ex + 124.0, 202.0, 58.0, 24.0, 11.0, true, TextAlign::Center, &b_ink);
+                        self.hits.push(HitRect { x: ex + 124.0, y: 202.0, w: 58.0, h: 24.0, action: PanelAction::EyeTest });
                         let eye_pct = (sim.eye_sec as f32 / (20.0 * 60.0)).clamp(0.0, 1.0);
-                        rt.FillRectangle(&rf(ex, 194.5, ew, 2.5), &b_track);
-                        rt.FillRectangle(&rf(ex, 194.5, ew * eye_pct, 2.5), &b_acc);
+                        rt.FillRectangle(&rf(ex, 231.0, ew, 3.0), &b_track);
+                        rt.FillRectangle(&rf(ex, 231.0, ew * eye_pct, 3.0), &b_acc);
 
                         // Sound bar
-                        rt.FillRoundedRectangle(&rrf(13.0, 203.0, PANEL_W - 26.0, 30.0, 11.0), &b_card);
-                        rt.DrawRoundedRectangle(&rrf(13.0, 203.0, PANEL_W - 26.0, 30.0, 11.0), &b_bd, 0.7, None);
-                        draw_switch(22.0, 210.5, cfg.sound_on, true);
-                        draw_text("Âm báo", 53.0, 203.0, 50.0, 30.0, 8.8, true, TextAlign::Left, if cfg.sound_on { &b_ink } else { &b_mut });
-                        self.hits.push(HitRect { x: 18.0, y: 204.0, w: 84.0, h: 28.0, action: PanelAction::ToggleSound });
-                        rt.FillRoundedRectangle(&rrf(110.0, 207.0, 224.0, 22.0, 7.0), &b_elev);
-                        draw_text(&format!("{} ▾", cfg.sound_type.label()), 118.0, 207.0, 208.0, 22.0, 8.8, false, TextAlign::Left, &b_ink);
-                        self.hits.push(HitRect { x: 110.0, y: 207.0, w: 224.0, h: 22.0, action: PanelAction::CycleSound });
-                        rt.FillRoundedRectangle(&rrf(340.0, 207.0, 68.0, 22.0, 11.0), &b_elev);
-                        draw_text("Thử âm", 340.0, 207.0, 68.0, 22.0, 8.4, true, TextAlign::Center, &b_acc);
-                        self.hits.push(HitRect { x: 340.0, y: 207.0, w: 68.0, h: 22.0, action: PanelAction::TestSound });
+                        rt.FillRoundedRectangle(&rrf(16.0, 242.0, PANEL_W - 32.0, 36.0, 12.0), &b_card);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 242.0, PANEL_W - 32.0, 36.0, 12.0), &b_bd, 0.7, None);
+                        draw_switch(26.0, 252.0, cfg.sound_on, true);
+                        draw_text("Âm báo", 62.0, 242.0, 60.0, 36.0, 11.5, true, TextAlign::Left, if cfg.sound_on { &b_ink } else { &b_mut });
+                        self.hits.push(HitRect { x: 22.0, y: 243.0, w: 100.0, h: 34.0, action: PanelAction::ToggleSound });
+                        rt.FillRoundedRectangle(&rrf(128.0, 246.0, 264.0, 28.0, 8.0), &b_elev);
+                        draw_text(&format!("{} ▾", cfg.sound_type.label()), 138.0, 246.0, 244.0, 28.0, 11.5, false, TextAlign::Left, &b_ink);
+                        self.hits.push(HitRect { x: 128.0, y: 246.0, w: 264.0, h: 28.0, action: PanelAction::CycleSound });
+                        rt.FillRoundedRectangle(&rrf(398.0, 246.0, 74.0, 28.0, 14.0), &b_elev);
+                        draw_text("Thử âm", 398.0, 246.0, 74.0, 28.0, 11.0, true, TextAlign::Center, &b_acc);
+                        self.hits.push(HitRect { x: 398.0, y: 246.0, w: 74.0, h: 28.0, action: PanelAction::TestSound });
 
                         // Reminder rows (pill toggle switches — NO checkboxes!)
                         let max_show = 4;
                         for (idx, r) in cfg.reminders.iter().take(max_show).enumerate() {
-                            let ry = 239.0 + (idx as f32) * 31.0;
-                            rt.FillRoundedRectangle(&rrf(13.0, ry, PANEL_W - 26.0, 27.0, 10.0), &b_card);
-                            rt.DrawRoundedRectangle(&rrf(13.0, ry, PANEL_W - 26.0, 27.0, 10.0), &b_bd, 0.6, None);
-                            draw_text(&r.time, 22.0, ry, 42.0, 27.0, 10.2, true, TextAlign::Left, if r.on { &b_acc } else { &b_mut });
-                            draw_text(&r.text, 66.0, ry, 212.0, 27.0, 9.0, false, TextAlign::Left, if r.on { &b_ink } else { &b_mut });
+                            let ry = 286.0 + (idx as f32) * 36.0;
+                            rt.FillRoundedRectangle(&rrf(16.0, ry, PANEL_W - 32.0, 32.0, 11.0), &b_card);
+                            rt.DrawRoundedRectangle(&rrf(16.0, ry, PANEL_W - 32.0, 32.0, 11.0), &b_bd, 0.6, None);
+                            draw_mono(&r.time, 26.0, ry, 54.0, 32.0, 12.5, true, TextAlign::Left, if r.on { &b_acc } else { &b_mut });
+                            draw_text(&r.text, 84.0, ry, 232.0, 32.0, 11.5, false, TextAlign::Left, if r.on { &b_ink } else { &b_mut });
                             let rep = if r.repeat == RepeatMode::Daily { "Hàng ngày" } else { "1 lần" };
-                            rt.FillRoundedRectangle(&rrf(282.0, ry + 6.0, 62.0, 15.0, 7.5), &b_track);
-                            draw_text(rep, 282.0, ry + 6.0, 62.0, 15.0, 7.4, false, TextAlign::Center, &b_mut);
-                            draw_switch(352.0, ry + 6.0, r.on, true);
-                            self.hits.push(HitRect { x: 348.0, y: ry, w: 36.0, h: 27.0, action: PanelAction::ToggleReminder(r.id) });
-                            draw_text("×", 388.0, ry, 20.0, 27.0, 11.0, true, TextAlign::Center, &b_mut);
-                            self.hits.push(HitRect { x: 386.0, y: ry, w: 24.0, h: 27.0, action: PanelAction::DeleteReminder(r.id) });
+                            rt.FillRoundedRectangle(&rrf(322.0, ry + 6.0, 72.0, 20.0, 10.0), &b_track);
+                            draw_text(rep, 322.0, ry + 6.0, 72.0, 20.0, 10.0, false, TextAlign::Center, &b_mut);
+                            draw_switch(402.0, ry + 8.0, r.on, true);
+                            self.hits.push(HitRect { x: 398.0, y: ry, w: 38.0, h: 32.0, action: PanelAction::ToggleReminder(r.id) });
+                            draw_text("×", 444.0, ry, 26.0, 32.0, 14.5, true, TextAlign::Center, &b_mut);
+                            self.hits.push(HitRect { x: 442.0, y: ry, w: 28.0, h: 32.0, action: PanelAction::DeleteReminder(r.id) });
                         }
                         if cfg.reminders.is_empty() {
-                            draw_text("Chưa có lịch nhắc — thêm ở bên dưới.", 14.0, 260.0, PANEL_W - 28.0, 24.0, 9.2, false, TextAlign::Center, &b_mut);
+                            draw_text("Chưa có lịch nhắc — thêm ở bên dưới.", 16.0, 320.0, PANEL_W - 32.0, 28.0, 12.0, false, TextAlign::Center, &b_mut);
                         }
 
-                        // Native EDIT inputs are positioned at y = 368; render Add button & Demo button.
-                        rt.FillRoundedRectangle(&rrf(286.0, 368.0, 60.0, 24.0, 8.0), &b_track);
+                        // Native EDIT inputs are positioned at y = 436; render Repeat & Add buttons.
+                        rt.FillRoundedRectangle(&rrf(328.0, 436.0, 74.0, 30.0, 9.0), &b_track);
                         let rep_lbl = if self.new_rem_repeat == RepeatMode::Daily { "Hàng ngày" } else { "1 lần" };
-                        draw_text(rep_lbl, 286.0, 368.0, 60.0, 24.0, 7.8, false, TextAlign::Center, &b_ink);
+                        draw_text(rep_lbl, 328.0, 436.0, 74.0, 30.0, 10.5, false, TextAlign::Center, &b_ink);
                         self.hits.push(HitRect {
-                            x: 286.0, y: 368.0, w: 60.0, h: 24.0,
+                            x: 328.0, y: 436.0, w: 74.0, h: 30.0,
                             action: PanelAction::ToggleNewRepeat,
                         });
-                        rt.FillRoundedRectangle(&rrf(352.0, 368.0, 63.0, 24.0, 12.0), &b_acc);
-                        draw_text("+ Thêm", 352.0, 368.0, 63.0, 24.0, 8.6, true, TextAlign::Center, &b_afg);
-                        self.hits.push(HitRect { x: 352.0, y: 368.0, w: 63.0, h: 24.0, action: PanelAction::AddReminder });
+                        rt.FillRoundedRectangle(&rrf(408.0, 436.0, 72.0, 30.0, 15.0), &b_acc);
+                        draw_text("+ Thêm", 408.0, 436.0, 72.0, 30.0, 11.5, true, TextAlign::Center, &b_afg);
+                        self.hits.push(HitRect { x: 408.0, y: 436.0, w: 72.0, h: 30.0, action: PanelAction::AddReminder });
 
-                        rt.FillRoundedRectangle(&rrf(13.0, 398.0, PANEL_W - 26.0, 28.0, 14.0), &b_elev);
-                        rt.DrawRoundedRectangle(&rrf(13.0, 398.0, PANEL_W - 26.0, 28.0, 14.0), &b_bd, 0.7, None);
-                        draw_text("Thử nhắc việc ngay (có âm báo)", 13.0, 398.0, PANEL_W - 26.0, 28.0, 9.2, true, TextAlign::Center, &b_ink);
-                        self.hits.push(HitRect { x: 13.0, y: 398.0, w: PANEL_W - 26.0, h: 28.0, action: PanelAction::DemoReminder });
+                        rt.FillRoundedRectangle(&rrf(16.0, 474.0, PANEL_W - 32.0, 34.0, 17.0), &b_elev);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 474.0, PANEL_W - 32.0, 34.0, 17.0), &b_bd, 0.7, None);
+                        draw_text("Thử nhắc việc ngay (có âm báo)", 16.0, 474.0, PANEL_W - 32.0, 34.0, 12.0, true, TextAlign::Center, &b_ink);
+                        self.hits.push(HitRect { x: 16.0, y: 474.0, w: PANEL_W - 32.0, h: 34.0, action: PanelAction::DemoReminder });
                     }
                 },
                 PanelState::Empty => {
-                    rt.FillRoundedRectangle(&rrf(14.0, 74.0, PANEL_W - 28.0, 350.0, 15.0), &b_card);
-                    draw_text("LẦN CHẠY ĐẦU", 30.0, 190.0, 200.0, 18.0, 9.4, true, TextAlign::Left, &b_grn);
-                    draw_text("Chưa có lịch nhắc hay dữ liệu", 30.0, 214.0, 368.0, 24.0, 13.0, true, TextAlign::Left, &b_ink);
-                    draw_text("Mèo đã sẵn sàng chạy trên taskbar. Hãy chọn 1–3 bé, thả cá hoặc thêm lịch nhắc nhé!", 30.0, 244.0, 368.0, 44.0, 10.0, false, TextAlign::Left, &b_mut);
-                    rt.FillRoundedRectangle(&rrf(30.0, 298.0, 150.0, 30.0, 15.0), &b_acc);
-                    draw_text("Bắt đầu sử dụng", 30.0, 298.0, 150.0, 30.0, 9.5, true, TextAlign::Center, &b_afg);
-                    self.hits.push(HitRect { x: 30.0, y: 298.0, w: 150.0, h: 30.0, action: PanelAction::BackToNormal });
+                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &b_card);
+                    draw_text("LẦN CHẠY ĐẦU", 36.0, 204.0, 240.0, 22.0, 12.0, true, TextAlign::Left, &b_grn);
+                    draw_text("Chưa có lịch nhắc hay dữ liệu", 36.0, 232.0, PANEL_W - 72.0, 28.0, 16.5, true, TextAlign::Left, &b_ink);
+                    draw_text("Mèo đã sẵn sàng chạy trên taskbar. Hãy chọn 1–3 bé, thả cá hoặc thêm lịch nhắc nhé!", 36.0, 268.0, PANEL_W - 72.0, 52.0, 12.8, false, TextAlign::Left, &b_mut);
+                    rt.FillRoundedRectangle(&rrf(36.0, 330.0, 180.0, 34.0, 17.0), &b_acc);
+                    draw_text("Bắt đầu sử dụng", 36.0, 330.0, 180.0, 34.0, 12.0, true, TextAlign::Center, &b_afg);
+                    self.hits.push(HitRect { x: 36.0, y: 330.0, w: 180.0, h: 34.0, action: PanelAction::BackToNormal });
                 }
                 PanelState::Updating => {
-                    rt.FillRoundedRectangle(&rrf(14.0, 74.0, PANEL_W - 28.0, 350.0, 15.0), &b_card);
+                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &b_card);
                     let pct = match upd_state { UpdateState::Downloading(p) => *p, UpdateState::Ready(_) => 100, _ => 42 };
                     if let Ok(wb) = make_brush(&rt, warn) {
-                        draw_text("CẬP NHẬT", 30.0, 180.0, 200.0, 18.0, 9.4, true, TextAlign::Left, &wb);
+                        draw_text("CẬP NHẬT", 36.0, 200.0, 240.0, 22.0, 12.0, true, TextAlign::Left, &wb);
                     }
                     let title = match upd_state {
-                        UpdateState::UpToDate => "Bạn đang dùng bản mới nhất (v1.0.0)".to_string(),
+                        UpdateState::UpToDate => format!("Bạn đang dùng bản mới nhất (v{})", env!("CARGO_PKG_VERSION")),
                         UpdateState::Ready(v) => format!("Sẵn sàng cập nhật v{v}"),
                         _ => format!("Đang kiểm tra / tải ({pct}%)"),
                     };
-                    draw_text(&title, 30.0, 204.0, 368.0, 24.0, 12.2, true, TextAlign::Left, &b_ink);
-                    rt.FillRoundedRectangle(&rrf(30.0, 238.0, 368.0, 8.0, 4.0), &b_track);
-                    rt.FillRoundedRectangle(&rrf(30.0, 238.0, 368.0 * (pct as f32 / 100.0), 8.0, 4.0), &b_acc);
-                    draw_text("Kiểm tra HTTPS + đối chiếu SHA-256 + thay file nguyên tử", 30.0, 254.0, 368.0, 30.0, 9.2, false, TextAlign::Left, &b_mut);
-                    rt.FillRoundedRectangle(&rrf(30.0, 294.0, 120.0, 28.0, 14.0), &b_elev);
-                    draw_text("Đóng", 30.0, 294.0, 120.0, 28.0, 9.2, true, TextAlign::Center, &b_ink);
-                    self.hits.push(HitRect { x: 30.0, y: 294.0, w: 120.0, h: 28.0, action: PanelAction::BackToNormal });
+                    draw_text(&title, 36.0, 228.0, PANEL_W - 72.0, 28.0, 15.8, true, TextAlign::Left, &b_ink);
+                    rt.FillRoundedRectangle(&rrf(36.0, 268.0, PANEL_W - 72.0, 10.0, 5.0), &b_track);
+                    rt.FillRoundedRectangle(&rrf(36.0, 268.0, (PANEL_W - 72.0) * (pct as f32 / 100.0), 10.0, 5.0), &b_acc);
+                    draw_text("Kiểm tra HTTPS + đối chiếu SHA-256 + thay file nguyên tử", 36.0, 288.0, PANEL_W - 72.0, 36.0, 12.0, false, TextAlign::Left, &b_mut);
+                    rt.FillRoundedRectangle(&rrf(36.0, 336.0, 136.0, 34.0, 17.0), &b_elev);
+                    draw_text("Đóng", 36.0, 336.0, 136.0, 34.0, 12.0, true, TextAlign::Center, &b_ink);
+                    self.hits.push(HitRect { x: 36.0, y: 336.0, w: 136.0, h: 34.0, action: PanelAction::BackToNormal });
                 }
                 PanelState::Error => {
-                    rt.FillRoundedRectangle(&rrf(14.0, 74.0, PANEL_W - 28.0, 350.0, 15.0), &b_card);
+                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &b_card);
                     if let Ok(eb) = make_brush(&rt, err_c) {
-                        rt.DrawRoundedRectangle(&rrf(14.0, 74.0, PANEL_W - 28.0, 350.0, 15.0), &eb, 1.0, None);
-                        draw_text("LỖI CẬP NHẬT", 30.0, 180.0, 200.0, 18.0, 9.4, true, TextAlign::Left, &eb);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &eb, 1.0, None);
+                        draw_text("LỖI CẬP NHẬT", 36.0, 200.0, 240.0, 22.0, 12.0, true, TextAlign::Left, &eb);
                     }
                     let msg = match upd_state {
                         UpdateState::Error(e) => e.as_str(),
                         _ => "Không thể kết nối hoặc mã băm SHA-256 không khớp.",
                     };
-                    draw_text(msg, 30.0, 206.0, 368.0, 62.0, 10.0, true, TextAlign::Left, &b_ink);
-                    draw_text("Bản hiện tại và lịch nhắc của bạn hoàn toàn an toàn.", 30.0, 270.0, 368.0, 24.0, 9.2, false, TextAlign::Left, &b_mut);
-                    rt.FillRoundedRectangle(&rrf(30.0, 304.0, 110.0, 28.0, 14.0), &b_acc);
-                    draw_text("Đóng", 30.0, 304.0, 110.0, 28.0, 9.2, true, TextAlign::Center, &b_afg);
-                    self.hits.push(HitRect { x: 30.0, y: 304.0, w: 110.0, h: 28.0, action: PanelAction::BackToNormal });
+                    draw_text(msg, 36.0, 230.0, PANEL_W - 72.0, 74.0, 12.8, true, TextAlign::Left, &b_ink);
+                    draw_text("Bản hiện tại và lịch nhắc của bạn hoàn toàn an toàn.", 36.0, 310.0, PANEL_W - 72.0, 28.0, 12.0, false, TextAlign::Left, &b_mut);
+                    rt.FillRoundedRectangle(&rrf(36.0, 348.0, 136.0, 34.0, 17.0), &b_acc);
+                    draw_text("Đóng", 36.0, 348.0, 136.0, 34.0, 12.0, true, TextAlign::Center, &b_afg);
+                    self.hits.push(HitRect { x: 36.0, y: 348.0, w: 136.0, h: 34.0, action: PanelAction::BackToNormal });
                 }
             }
 
             // Footer
-            rt.FillRectangle(&rf(1.0, PANEL_H - 28.0, PANEL_W - 2.0, 0.8), &b_bd);
-            draw_text(cfg_loc.footer_label(), 14.0, PANEL_H - 27.0, 210.0, 26.0, 8.6, false, TextAlign::Left, &b_mut);
+            rt.FillRectangle(&rf(1.0, PANEL_H - 34.0, PANEL_W - 2.0, 0.8), &b_bd);
+            draw_text(cfg_loc.footer_label(), 16.0, PANEL_H - 33.0, 270.0, 32.0, 11.2, false, TextAlign::Left, &b_mut);
             let foot_r = format!("{fps} FPS · {} ♥", sim.total_pets);
-            draw_text(&foot_r, 230.0, PANEL_H - 27.0, 184.0, 26.0, 8.6, true, TextAlign::Right, &b_grn);
+            draw_mono(&foot_r, 296.0, PANEL_H - 33.0, 184.0, 32.0, 11.2, true, TextAlign::Right, &b_grn);
 
-            let _ = rt.EndDraw(None, None);
+            if rt.EndDraw(None, None).is_err() {
+                let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp);
+            }
         }
 
-        // Present via UpdateLayeredWindow-less BitBlt using DC? For WS_POPUP non-layered,
         // BitBlt straight from memory DC to window DC.
         unsafe {
             let hdc_dst = windows::Win32::Graphics::Gdi::GetDC(self.hwnd);
@@ -910,6 +1033,15 @@ impl ControlPanel {
 impl Drop for ControlPanel {
     fn drop(&mut self) {
         unsafe {
+            if !self.edit_font.0.is_null() {
+                let _ = DeleteObject(self.edit_font);
+            }
+            if !self.brush_edit_dark.0.is_null() {
+                let _ = DeleteObject(self.brush_edit_dark);
+            }
+            if !self.brush_edit_light.0.is_null() {
+                let _ = DeleteObject(self.brush_edit_light);
+            }
             let _ = DestroyWindow(self.edit_time);
             let _ = DestroyWindow(self.edit_text);
             let _ = DestroyWindow(self.hwnd);

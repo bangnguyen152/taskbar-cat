@@ -128,7 +128,8 @@ pub fn spawn_update_flow(
                 return;
             }
         };
-        let manifest: UpdateManifest = match serde_json::from_slice(&bytes) {
+        let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let manifest: UpdateManifest = match serde_json::from_slice(clean) {
             Ok(m) => m,
             Err(e) => {
                 set(UpdateState::Error(format!("Manifest không hợp lệ: {e}")));

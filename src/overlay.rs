@@ -1,11 +1,12 @@
 use crate::renderer::{
     bind_dc, draw_particles_and_popups, draw_season_ground, draw_season_weather,
     draw_seasonal_accessory, draw_style_cat, draw_toy, el, hex_cf, make_brush, mat_translate,
-    D2DRenderer,
+    D2DRenderer, GroundGeometryCache,
 };
 use crate::seasons::{has_headwear, Holiday, Season};
 use crate::sim::{CatMood, Simulation, CANVAS_H, FOOT_Y};
 use crate::styles::{get_cat_rig, STYLES};
+use std::cell::RefCell;
 use std::mem::size_of;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
@@ -57,6 +58,7 @@ impl LayeredSurface {
             let hbmp = CreateDIBSection(hdc_mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
             let old_obj = SelectObject(hdc_mem, hbmp);
             ReleaseDC(HWND::default(), screen);
+            bind_dc(&dc_rt, hdc_mem, w, h)?;
             Ok(Self {
                 hdc_mem,
                 hbmp,
@@ -124,6 +126,7 @@ pub struct TaskbarOverlay {
     pub height_px: i32,
     pub scale: f32,
     pub visible: bool,
+    ground_cache: RefCell<Option<GroundGeometryCache>>,
 }
 
 impl TaskbarOverlay {
@@ -197,6 +200,7 @@ impl TaskbarOverlay {
             height_px,
             scale,
             visible: true,
+            ground_cache: RefCell::new(None),
         })
     }
 
@@ -290,9 +294,6 @@ impl TaskbarOverlay {
         if !self.visible {
             return;
         }
-        if bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, self.width_px, self.height_px).is_err() {
-            return;
-        }
         let logical_w = (self.width_px as f32) / self.scale;
         let hide_hat = has_headwear(season_fx, season, holiday);
         let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
@@ -312,7 +313,8 @@ impl TaskbarOverlay {
 
             if season_fx {
                 draw_season_weather(&rt, renderer, logical_w, season, holiday, &sim.weather, dark);
-                draw_season_ground(&rt, &renderer.factory, logical_w, season, holiday, sim.time_sec, dark);
+                let mut cache = self.ground_cache.borrow_mut();
+                draw_season_ground(&rt, &renderer.factory, &mut cache, logical_w, season, holiday, sim.time_sec, dark);
             }
 
             if let Some(ref toy) = sim.toy {
@@ -380,7 +382,9 @@ impl TaskbarOverlay {
 
             let _ = mat_translate(0.0, 0.0);
             draw_particles_and_popups(&rt, renderer, &sim.particles, &sim.popups);
-            let _ = rt.EndDraw(None, None);
+            if rt.EndDraw(None, None).is_err() {
+                let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, self.width_px, self.height_px);
+            }
         }
         self.surface.present(self.hwnd, self.x, self.y);
     }

@@ -31,8 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use styles::STYLES;
 use taskbar::{
-    discover_taskbars_fast, is_fullscreen_or_busy, local_datetime, start_uia_gap_worker,
-    system_prefers_dark, CpuMonitor, TaskbarInfo,
+    discover_taskbars_fast, is_fullscreen_or_busy, local_datetime, refresh_existing_taskbar_rects,
+    start_uia_gap_worker, system_prefers_dark, CpuMonitor, TaskbarInfo,
 };
 use tray::{
     TrayIcon, MENU_CHECK_UPDATE, MENU_DROP_FISH, MENU_DROP_YARN, MENU_MEETING, MENU_OPEN_PANEL,
@@ -40,27 +40,31 @@ use tray::{
 };
 use updater::{UpdateState, WM_UPDATE_RESTART};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, CreateWaitableTimerExW, SetWaitableTimer,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DispatchMessageW, GetCursorPos, PeekMessageW, PostQuitMessage,
-    RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects, PeekMessageW,
+    PostQuitMessage, RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_CTLCOLOREDIT, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
 };
 
 const HOTKEY_MEETING: i32 = 1;
 const TIMER_ONE_SEC: usize = 1;
-const APP_VERSION: &str = "1.0.0";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct AppState {
     cfg_path: PathBuf,
@@ -81,6 +85,9 @@ struct AppState {
     fps_last: Instant,
     measured_fps: u32,
     last_frame: Instant,
+    fullscreen_busy: bool,
+    sec_ticks: u32,
+    overlay_dirty: bool,
     quit: bool,
     last_date: (i32, u32, u32),
 }
@@ -137,10 +144,9 @@ impl AppState {
     }
 
     fn sync_overlays_visibility(&mut self) {
-        let fullscreen = is_fullscreen_or_busy();
         for (i, ov) in self.overlays.iter_mut().enumerate() {
             if let Some(tb) = self.taskbars.get(i) {
-                let show = !self.sim.meeting_mode && !fullscreen && !tb.is_hidden_now;
+                let show = !self.sim.meeting_mode && !self.fullscreen_busy && !tb.is_hidden_now;
                 ov.sync_rect(&self.renderer, tb.bar_rect, tb.dpi, show);
             }
         }
@@ -171,7 +177,7 @@ impl AppState {
         );
     }
 
-    fn refresh_taskbars(&mut self) {
+    fn refresh_taskbars_full(&mut self) {
         let mut tbs = discover_taskbars_fast();
         if let Ok(guard) = self.uia_gaps.lock() {
             if let Some(ref exact_gaps) = *guard {
@@ -196,6 +202,21 @@ impl AppState {
             self.sim.set_gaps(self.taskbars[0].gaps.clone());
             self.sync_overlays_visibility();
         }
+    }
+
+    fn refresh_taskbars_fast(&mut self) {
+        refresh_existing_taskbar_rects(&mut self.taskbars);
+        if let Ok(guard) = self.uia_gaps.lock() {
+            if let Some(ref exact_gaps) = *guard {
+                if let Some(first) = self.taskbars.first_mut() {
+                    if first.gaps != *exact_gaps {
+                        first.gaps = exact_gaps.clone();
+                        self.sim.set_gaps(first.gaps.clone());
+                    }
+                }
+            }
+        }
+        self.sync_overlays_visibility();
     }
 
     fn handle_panel_action(&mut self, act: PanelAction) {
@@ -399,6 +420,8 @@ impl AppState {
                 self.save();
             }
         }
+        self.overlay_dirty = true;
+        self.panel.sync_ime_inputs();
         self.render_panel();
     }
 
@@ -420,7 +443,9 @@ impl AppState {
     }
 
     fn on_one_second(&mut self) {
+        self.sec_ticks = self.sec_ticks.wrapping_add(1);
         self.system_dark = system_prefers_dark();
+        self.fullscreen_busy = is_fullscreen_or_busy();
         let (y, mo, d, h, mi, _) = local_datetime();
         self.last_date = (y, mo, d);
         self.sim.night = h >= 22 || h < 6;
@@ -430,20 +455,37 @@ impl AppState {
         if self.sim.tick_one_second(&mut self.cfg, y, mo, d, h, mi, accent) && self.cfg.sound_on {
             play_alert(self.cfg.sound_type);
         }
-        self.refresh_taskbars();
+        if self.sec_ticks % 5 == 0 {
+            self.refresh_taskbars_full();
+        } else {
+            self.refresh_taskbars_fast();
+        }
         if self.panel.visible {
             self.render_panel();
         }
     }
 
+    fn frame_interval(&self) -> Duration {
+        let hz = self.primary_taskbar().map(|t| t.refresh_hz).unwrap_or(60);
+        let static_idle = self.cfg.is_static
+            && !self.overlay_dirty
+            && self.sim.toy.is_none()
+            && self.sim.particles.is_empty()
+            && self.sim.popups.is_empty()
+            && !self.sim.cats.iter().any(|c| c.is_jumping);
+        let target_fps = if static_idle && !self.panel.is_animating() {
+            2
+        } else if self.cfg.eco_30fps {
+            30
+        } else {
+            hz.clamp(30, 60)
+        };
+        Duration::from_secs_f32(1.0 / target_fps as f32)
+    }
+
     fn step_and_render(&mut self) {
         let now = Instant::now();
-        let hz = self.primary_taskbar().map(|t| t.refresh_hz).unwrap_or(60).clamp(30, 240);
-        let min_frame = if self.cfg.eco_30fps {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_secs_f32(1.0 / hz as f32)
-        };
+        let min_frame = self.frame_interval();
         if now.duration_since(self.last_frame) < min_frame {
             return;
         }
@@ -458,6 +500,10 @@ impl AppState {
             self.fps_last = now;
         }
 
+        if self.panel.visible && self.panel.step_animation(dt) {
+            self.render_panel();
+        }
+
         let dark = self.is_dark();
         let accent = self.accent();
         let (season, holiday) = resolve_season_mode(&self.cfg.season_mode, self.last_date.0, self.last_date.1, self.last_date.2);
@@ -467,7 +513,7 @@ impl AppState {
             .map(|tb| (tb.bar_rect.right - tb.bar_rect.left) as f32 / ((tb.dpi.max(96) as f32) / 96.0))
             .unwrap_or(1200.0);
 
-        if !self.sim.meeting_mode && !is_fullscreen_or_busy() {
+        if !self.sim.meeting_mode && !self.fullscreen_busy {
             if let Some(tb) = self.primary_taskbar() {
                 if !tb.is_hidden_now {
                     self.sim.update(&self.cfg, logical_w, dt, self.last_date.0, self.last_date.1, self.last_date.2, accent);
@@ -479,6 +525,7 @@ impl AppState {
                 }
                 ov.render(&self.renderer, &self.sim, self.cfg.cat_count, self.cfg.season_fx, season, holiday, dark);
             }
+            self.overlay_dirty = false;
             if let (Some(rem), Some(tb)) = (self.sim.active_reminder.clone(), self.primary_taskbar().cloned()) {
                 self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[0].x, tb.dpi, &rem, dark, accent);
             } else {
@@ -496,7 +543,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
             let hit = APP.with(|cell| {
-                let b = cell.borrow();
+                let Ok(b) = cell.try_borrow() else { return false };
                 let Some(app) = b.as_ref() else { return false };
                 if app.cfg.mouse_mode == MouseMode::Through || app.sim.meeting_mode {
                     return false;
@@ -526,11 +573,14 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_LBUTTONDOWN => {
             let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
-                    let accent = app.accent();
-                    let count = app.cfg.cat_count;
-                    app.sim.pet_cat_at(lx_raw / scale, count, accent);
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
+                        let accent = app.accent();
+                        let count = app.cfg.cat_count;
+                        app.sim.pet_cat_at(lx_raw / scale, count, accent);
+                        app.overlay_dirty = true;
+                    }
                 }
             });
             LRESULT(0)
@@ -538,19 +588,24 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_MBUTTONDOWN => {
             let lx_raw = (lparam.0 & 0xffff) as i16 as f32;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
-                    let accent = app.accent();
-                    let kind = if app.sim.rng.next_f32() < 0.5 { ToyKind::Fish } else { ToyKind::Yarn };
-                    app.sim.drop_toy(kind, Some(lx_raw / scale), accent);
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let scale = app.overlays.iter().find(|o| o.hwnd == hwnd).map(|o| o.scale).unwrap_or(1.0);
+                        let accent = app.accent();
+                        let kind = if app.sim.rng.next_f32() < 0.5 { ToyKind::Fish } else { ToyKind::Yarn };
+                        app.sim.drop_toy(kind, Some(lx_raw / scale), accent);
+                        app.overlay_dirty = true;
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_RBUTTONUP => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.toggle_panel();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.toggle_panel();
+                    }
                 }
             });
             LRESULT(0)
@@ -558,8 +613,10 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_HOTKEY => {
             if wparam.0 as i32 == HOTKEY_MEETING {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.toggle_meeting();
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.toggle_meeting();
+                        }
                     }
                 });
             }
@@ -568,8 +625,10 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_TIMER => {
             if wparam.0 == TIMER_ONE_SEC {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.on_one_second();
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.on_one_second();
+                        }
                     }
                 });
             }
@@ -579,34 +638,44 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let ev = (lparam.0 & 0xffff) as u32;
             if ev == WM_LBUTTONUP {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.toggle_panel();
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.toggle_panel();
+                        }
                     }
                 });
             } else if ev == WM_RBUTTONUP {
                 let cmd = APP.with(|cell| {
-                    cell.borrow().as_ref().map(|a| a.tray.show_context_menu(a.sim.meeting_mode)).unwrap_or(0)
+                    cell.try_borrow().ok().and_then(|b| b.as_ref().map(|a| a.tray.show_context_menu(a.sim.meeting_mode))).unwrap_or(0)
                 });
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        let accent = app.accent();
-                        match cmd {
-                            MENU_OPEN_PANEL => app.toggle_panel(),
-                            MENU_DROP_FISH => app.sim.drop_toy(ToyKind::Fish, None, accent),
-                            MENU_DROP_YARN => app.sim.drop_toy(ToyKind::Yarn, None, accent),
-                            MENU_MEETING => app.toggle_meeting(),
-                            MENU_CHECK_UPDATE => {
-                                if let Some(tb) = app.primary_taskbar().cloned() {
-                                    app.panel.set_visible(true, tb.bar_rect, tb.dpi, &app.renderer);
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            let accent = app.accent();
+                            match cmd {
+                                MENU_OPEN_PANEL => app.toggle_panel(),
+                                MENU_DROP_FISH => {
+                                    app.sim.drop_toy(ToyKind::Fish, None, accent);
+                                    app.overlay_dirty = true;
                                 }
-                                app.handle_panel_action(PanelAction::CheckUpdate);
+                                MENU_DROP_YARN => {
+                                    app.sim.drop_toy(ToyKind::Yarn, None, accent);
+                                    app.overlay_dirty = true;
+                                }
+                                MENU_MEETING => app.toggle_meeting(),
+                                MENU_CHECK_UPDATE => {
+                                    if let Some(tb) = app.primary_taskbar().cloned() {
+                                        app.panel.set_visible(true, tb.bar_rect, tb.dpi, &app.renderer);
+                                    }
+                                    app.handle_panel_action(PanelAction::CheckUpdate);
+                                }
+                                MENU_QUIT => {
+                                    app.save();
+                                    app.quit = true;
+                                    PostQuitMessage(0);
+                                }
+                                _ => {}
                             }
-                            MENU_QUIT => {
-                                app.save();
-                                app.quit = true;
-                                PostQuitMessage(0);
-                            }
-                            _ => {}
                         }
                     }
                 });
@@ -615,9 +684,11 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         WM_UPDATE_RESTART => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.save();
-                    app.quit = true;
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.save();
+                        app.quit = true;
+                    }
                 }
             });
             PostQuitMessage(0);
@@ -633,20 +704,36 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 
 unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CTLCOLOREDIT => {
+            let brush = APP.with(|cell| {
+                let Ok(b) = cell.try_borrow() else { return None };
+                let app = b.as_ref()?;
+                let dark = app.is_dark();
+                Some(app.panel.handle_ctlcolor_edit(HDC(wparam.0 as *mut _), dark))
+            });
+            if let Some(hb) = brush {
+                LRESULT(hb.0 as isize)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xffff) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let lx = x / app.panel.scale;
-                    let ly = y / app.panel.scale;
-                    let act = app.panel.hit_test(lx, ly);
-                    if matches!(act, PanelAction::SetSpeed(_)) {
-                        app.panel.drag_speed = true;
-                        let sp = app.panel.speed_from_x(lx);
-                        app.handle_panel_action(PanelAction::SetSpeed(sp));
-                    } else if !matches!(act, PanelAction::None) {
-                        app.handle_panel_action(act);
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let lx = x / app.panel.scale;
+                        let ly = y / app.panel.scale;
+                        let act = app.panel.hit_test(lx, ly);
+                        if matches!(act, PanelAction::SetSpeed(_)) {
+                            app.panel.drag_speed = true;
+                            let sp = app.panel.speed_from_x(lx);
+                            app.handle_panel_action(PanelAction::SetSpeed(sp));
+                        } else if !matches!(act, PanelAction::None) {
+                            app.handle_panel_action(act);
+                        }
                     }
                 }
             });
@@ -654,11 +741,13 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_MOUSEMOVE => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if app.panel.drag_speed {
-                        let x = (lparam.0 & 0xffff) as i16 as f32;
-                        let sp = app.panel.speed_from_x(x / app.panel.scale);
-                        app.handle_panel_action(PanelAction::SetSpeed(sp));
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if app.panel.drag_speed {
+                            let x = (lparam.0 & 0xffff) as i16 as f32;
+                            let sp = app.panel.speed_from_x(x / app.panel.scale);
+                            app.handle_panel_action(PanelAction::SetSpeed(sp));
+                        }
                     }
                 }
             });
@@ -666,8 +755,10 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_LBUTTONUP => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.panel.drag_speed = false;
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.panel.drag_speed = false;
+                    }
                 }
             });
             LRESULT(0)
@@ -676,8 +767,10 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.render_panel();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.render_panel();
+                    }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -693,21 +786,23 @@ unsafe extern "system" fn bubble_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             let x = (lparam.0 & 0xffff) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    let act = app.bubble.hit_test(x / app.bubble.scale, y / app.bubble.scale);
-                    match act {
-                        BubbleAction::Done => {
-                            app.sim.active_reminder = None;
-                            app.bubble.hide();
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        let act = app.bubble.hit_test(x / app.bubble.scale, y / app.bubble.scale);
+                        match act {
+                            BubbleAction::Done => {
+                                app.sim.active_reminder = None;
+                                app.bubble.hide();
+                            }
+                            BubbleAction::Snooze => {
+                                let (_, _, _, h, mi, _) = local_datetime();
+                                let accent = app.accent();
+                                app.sim.snooze_active_reminder(&mut app.cfg, &format!("{h:02}:{mi:02}"), accent);
+                                app.save();
+                                app.bubble.hide();
+                            }
+                            BubbleAction::None => {}
                         }
-                        BubbleAction::Snooze => {
-                            let (_, _, _, h, mi, _) = local_datetime();
-                            let accent = app.accent();
-                            app.sim.snooze_active_reminder(&mut app.cfg, &format!("{h:02}:{mi:02}"), accent);
-                            app.save();
-                            app.bubble.hide();
-                        }
-                        BubbleAction::None => {}
                     }
                 }
             });
@@ -737,14 +832,27 @@ fn register_classes() {
 }
 
 fn main() {
-    unsafe {
+    let _mutex = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _mutex = CreateMutexW(None, true, w!("Local\\TaskbarCat_SingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            return;
+        let mut held = None;
+        for attempt in 0..8 {
+            if let Ok(h) = CreateMutexW(None, true, w!("Local\\TaskbarCat_SingleInstance")) {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    held = Some(h);
+                    break;
+                }
+                let _ = CloseHandle(h);
+            }
+            if attempt < 7 {
+                std::thread::sleep(Duration::from_millis(150));
+            }
         }
+        let Some(h) = held else {
+            return;
+        };
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+        h
+    };
 
     register_classes();
 
@@ -824,6 +932,9 @@ fn main() {
         fps_last: Instant::now(),
         measured_fps: 60,
         last_frame: Instant::now(),
+        fullscreen_busy: is_fullscreen_or_busy(),
+        sec_ticks: 0,
+        overlay_dirty: true,
         quit: false,
         last_date: (y, mo, d),
     };
@@ -837,48 +948,80 @@ fn main() {
                 ov.render(&a.renderer, &a.sim, a.cfg.cat_count, a.cfg.season_fx, season, holiday, dark);
                 ov.ensure_topmost();
             }
+            a.overlay_dirty = false;
         }
     });
+
+    let frame_timer = unsafe {
+        CreateWaitableTimerExW(
+            None,
+            PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .ok()
+    };
 
     let mut msg = MSG::default();
     loop {
         unsafe {
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let mut processed = 0u32;
+            while processed < 64 && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 let _ = DispatchMessageW(&msg);
+                processed += 1;
             }
             let mut pt = windows::Win32::Foundation::POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        if let Some(ov) = app.overlays.first() {
-                            let lx = (pt.x - ov.x) as f32 / ov.scale;
-                            let ly = (pt.y - ov.y) as f32 / ov.scale;
-                            app.sim.mouse_in = ly >= 0.0 && ly <= sim::CANVAS_H && lx >= 0.0 && lx <= (ov.width_px as f32 / ov.scale);
-                            app.sim.mouse_x = lx;
-                            app.sim.mouse_y = ly;
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            if let Some(ov) = app.overlays.first() {
+                                let lx = (pt.x - ov.x) as f32 / ov.scale;
+                                let ly = (pt.y - ov.y) as f32 / ov.scale;
+                                app.sim.mouse_in = ly >= 0.0 && ly <= sim::CANVAS_H && lx >= 0.0 && lx <= (ov.width_px as f32 / ov.scale);
+                                app.sim.mouse_x = lx;
+                                app.sim.mouse_y = ly;
+                            }
                         }
                     }
                 });
             }
         }
 
-        let should_quit = APP.with(|cell| {
-            let mut b = cell.borrow_mut();
-            let Some(app) = b.as_mut() else { return true };
+        let (should_quit, rem_wait) = APP.with(|cell| {
+            let Ok(mut b) = cell.try_borrow_mut() else { return (false, Duration::from_millis(8)) };
+            let Some(app) = b.as_mut() else { return (true, Duration::from_millis(8)) };
             if app.quit {
-                return true;
+                return (true, Duration::from_millis(0));
             }
             app.step_and_render();
-            false
+            let interval = app.frame_interval();
+            let elapsed = app.last_frame.elapsed();
+            let rem = interval.saturating_sub(elapsed).clamp(Duration::from_millis(1), Duration::from_millis(50));
+            (false, rem)
         });
         if should_quit {
             break;
         }
-        std::thread::sleep(Duration::from_millis(4));
+        let rem_ms = rem_wait.as_millis().clamp(1, 50) as u32;
+        if let Some(timer) = frame_timer {
+            unsafe {
+                let due_100ns = (-(rem_wait.as_nanos() as i64 / 100)).min(-10_000);
+                let _ = SetWaitableTimer(timer, &due_100ns, 0, None, None, false);
+                let _ = MsgWaitForMultipleObjects(Some(&[timer]), false, rem_ms + 2, QS_ALLINPUT);
+            }
+        } else {
+            unsafe {
+                let _ = MsgWaitForMultipleObjects(None, false, rem_ms, QS_ALLINPUT);
+            }
+        }
     }
 
     unsafe {
+        if let Some(timer) = frame_timer {
+            let _ = CloseHandle(timer);
+        }
         let _ = UnregisterHotKey(host_hwnd, HOTKEY_MEETING);
         CoUninitialize();
     }

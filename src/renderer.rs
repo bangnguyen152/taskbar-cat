@@ -1,6 +1,8 @@
 use crate::seasons::{Holiday, Season, ToyKind};
 use crate::sim::{CatMood, CatState, Particle, ParticleKind, Popup, Toy, WeatherKind, WeatherParticle, CANVAS_H, FOOT_Y};
 use crate::styles::{get_cat_rig, Rgba, STYLES};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -34,6 +36,7 @@ pub struct D2DRenderer {
     pub font_collection: Option<IDWriteFontCollection1>,
     pub font_family: String,
     pub stroke_round: ID2D1StrokeStyle,
+    fmt_cache: RefCell<HashMap<(u32, bool, u8, bool), IDWriteTextFormat>>,
 }
 
 impl D2DRenderer {
@@ -87,6 +90,7 @@ impl D2DRenderer {
                 font_collection,
                 font_family,
                 stroke_round,
+                fmt_cache: RefCell::new(HashMap::new()),
             })
         }
     }
@@ -107,7 +111,18 @@ impl D2DRenderer {
     }
 
     pub fn text_format(&self, size: f32, bold: bool, align: TextAlign) -> Result<IDWriteTextFormat> {
-        let family_w: Vec<u16> = self.font_family.encode_utf16().chain(Some(0)).collect();
+        self.text_format_ex(size, bold, align, false)
+    }
+
+    pub fn text_format_mono(&self, size: f32, bold: bool, align: TextAlign) -> Result<IDWriteTextFormat> {
+        self.text_format_ex(size, bold, align, true)
+    }
+
+    pub fn text_format_ex(&self, size: f32, bold: bool, align: TextAlign, mono: bool) -> Result<IDWriteTextFormat> {
+        let key = ((size * 10.0).round() as u32, bold, align as u8, mono);
+        if let Some(cached) = self.fmt_cache.borrow().get(&key) {
+            return Ok(cached.clone());
+        }
         let locale_w = w!("vi-VN");
         let weight = if bold {
             DWRITE_FONT_WEIGHT_BOLD
@@ -115,26 +130,66 @@ impl D2DRenderer {
             DWRITE_FONT_WEIGHT_NORMAL
         };
         unsafe {
-            let fmt = if let Some(ref col) = self.font_collection {
-                self.dwrite.CreateTextFormat(
-                    windows::core::PCWSTR(family_w.as_ptr()),
-                    col,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    locale_w,
-                )?
+            let fmt = if mono {
+                let family_w: Vec<u16> = self.font_family.encode_utf16().chain(Some(0)).collect();
+                if let Some(ref col) = self.font_collection {
+                    self.dwrite.CreateTextFormat(
+                        windows::core::PCWSTR(family_w.as_ptr()),
+                        col,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        locale_w,
+                    )?
+                } else {
+                    self.dwrite.CreateTextFormat(
+                        windows::core::PCWSTR(family_w.as_ptr()),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        locale_w,
+                    )?
+                }
             } else {
-                self.dwrite.CreateTextFormat(
-                    windows::core::PCWSTR(family_w.as_ptr()),
+                let ui_res = self.dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
                     locale_w,
-                )?
+                );
+                match ui_res {
+                    Ok(f) => f,
+                    Err(_) => {
+                        let family_w: Vec<u16> = self.font_family.encode_utf16().chain(Some(0)).collect();
+                        if let Some(ref col) = self.font_collection {
+                            self.dwrite.CreateTextFormat(
+                                windows::core::PCWSTR(family_w.as_ptr()),
+                                col,
+                                weight,
+                                DWRITE_FONT_STYLE_NORMAL,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                size,
+                                locale_w,
+                            )?
+                        } else {
+                            self.dwrite.CreateTextFormat(
+                                windows::core::PCWSTR(family_w.as_ptr()),
+                                None,
+                                weight,
+                                DWRITE_FONT_STYLE_NORMAL,
+                                DWRITE_FONT_STRETCH_NORMAL,
+                                size,
+                                locale_w,
+                            )?
+                        }
+                    }
+                }
             };
             let talign = match align {
                 TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -143,6 +198,7 @@ impl D2DRenderer {
             };
             let _ = fmt.SetTextAlignment(talign);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            self.fmt_cache.borrow_mut().insert(key, fmt.clone());
             Ok(fmt)
         }
     }
@@ -261,6 +317,84 @@ fn draw_cubic_curve(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D
     }
 }
 
+pub struct GroundGeometryCache {
+    pub key: (i32, Season, Option<Holiday>),
+    pub wave_geom: Option<ID2D1PathGeometry>,
+    pub detail_geom: Option<ID2D1PathGeometry>,
+}
+
+fn build_wave_geom(factory: &ID2D1Factory, w: f32, gy: f32, wave_amp: f32, step: f32) -> Option<ID2D1PathGeometry> {
+    unsafe {
+        let geom = factory.CreatePathGeometry().ok()?;
+        let sink = geom.Open().ok()?;
+        sink.BeginFigure(pt(0.0, CANVAS_H), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(pt(0.0, gy));
+        let mut x = 0.0;
+        while x <= w + step {
+            let y = gy - wave_amp + (x * 0.06).sin() * 1.3;
+            sink.AddLine(pt(x, y));
+            x += step;
+        }
+        sink.AddLine(pt(w, CANVAS_H));
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        if sink.Close().is_ok() {
+            Some(geom)
+        } else {
+            None
+        }
+    }
+}
+
+fn build_xmas_pines_geom(factory: &ID2D1Factory, w: f32) -> Option<ID2D1PathGeometry> {
+    unsafe {
+        let geom = factory.CreatePathGeometry().ok()?;
+        let sink = geom.Open().ok()?;
+        let mut x = 22.0;
+        while x < w {
+            sink.BeginFigure(pt(x - 4.0, 73.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(pt(x, 65.5));
+            sink.AddLine(pt(x + 4.0, 73.0));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            x += 78.0;
+        }
+        if sink.Close().is_ok() {
+            Some(geom)
+        } else {
+            None
+        }
+    }
+}
+
+fn build_vn_stars_geom(factory: &ID2D1Factory, w: f32) -> Option<ID2D1PathGeometry> {
+    unsafe {
+        let geom = factory.CreatePathGeometry().ok()?;
+        let sink = geom.Open().ok()?;
+        let mut x = 26.0;
+        while x < w {
+            let cy = 72.8;
+            let r_out = 2.6;
+            let r_in = 1.1;
+            for i in 0..10 {
+                let ang = -PI / 2.0 + (i as f32) * PI / 5.0;
+                let rad = if i % 2 == 0 { r_out } else { r_in };
+                let p = pt(x + ang.cos() * rad, cy + ang.sin() * rad);
+                if i == 0 {
+                    sink.BeginFigure(p, D2D1_FIGURE_BEGIN_FILLED);
+                } else {
+                    sink.AddLine(p);
+                }
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            x += 58.0;
+        }
+        if sink.Close().is_ok() {
+            Some(geom)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn draw_season_weather(
     rt: &ID2D1RenderTarget,
     d: &D2DRenderer,
@@ -270,22 +404,27 @@ pub fn draw_season_weather(
     weather: &[WeatherParticle],
     dark: bool,
 ) {
+    if weather.is_empty() {
+        return;
+    }
     unsafe {
+        let Ok(b) = make_brush(rt, hex_cf(0xffffff, 1.0)) else { return };
+        let sb = if !dark { make_brush(rt, hex_cf(0x94a3b8, 0.35)).ok() } else { None };
         let mut prev = windows::Foundation::Numerics::Matrix3x2::default();
         rt.GetTransform(&mut prev);
         for p in weather {
-            let Ok(b) = make_brush(rt, hex_cf(p.color, p.alpha)) else { continue };
+            b.SetColor(&hex_cf(p.color, p.alpha));
             match p.kind {
                 WeatherKind::Snow | WeatherKind::Mote => {
                     rt.FillEllipse(&el(p.x, p.y, p.r, p.r), &b);
                     if p.kind == WeatherKind::Snow && !dark {
-                        if let Ok(sb) = make_brush(rt, hex_cf(0x94a3b8, 0.35 * p.alpha)) {
-                            rt.DrawEllipse(&el(p.x, p.y, p.r, p.r), &sb, 0.6, None);
+                        if let Some(ref sbrush) = sb {
+                            sbrush.SetColor(&hex_cf(0x94a3b8, 0.35 * p.alpha));
+                            rt.DrawEllipse(&el(p.x, p.y, p.r, p.r), sbrush, 0.6, None);
                         }
                     }
                 }
                 WeatherKind::Heart => {
-                    let _ = d;
                     rt.FillEllipse(&el(p.x - 1.3, p.y - 1.0, 1.6, 1.6), &b);
                     rt.FillEllipse(&el(p.x + 1.3, p.y - 1.0, 1.6, 1.6), &b);
                     fill_poly(&d.factory, rt, &b, &[(p.x - 2.8, p.y - 0.5), (p.x + 2.8, p.y - 0.5), (p.x, p.y + 3.0)], None);
@@ -302,9 +441,11 @@ pub fn draw_season_weather(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_season_ground(
     rt: &ID2D1RenderTarget,
     factory: &ID2D1Factory,
+    cache: &mut Option<GroundGeometryCache>,
     w: f32,
     season: Season,
     holiday: Option<Holiday>,
@@ -312,39 +453,52 @@ pub fn draw_season_ground(
     dark: bool,
 ) {
     let gy = 69.0f32;
+    let key = (w.round() as i32, season, holiday);
+    if cache.as_ref().map(|c| c.key) != Some(key) {
+        let wave_geom = match holiday {
+            Some(Holiday::Xmas) => build_wave_geom(factory, w, gy, 1.8, 18.0),
+            Some(Holiday::Valentine) => build_wave_geom(factory, w, gy, 1.5, 20.0),
+            Some(Holiday::Halloween) => build_wave_geom(factory, w, gy, 1.6, 17.0),
+            Some(Holiday::Tet) | Some(Holiday::MidAutumn) | Some(Holiday::VnHoliday) => None,
+            None => match season {
+                Season::Spring => build_wave_geom(factory, w, gy, 1.9, 18.0),
+                Season::Summer => build_wave_geom(factory, w, gy, 1.2, 21.0),
+                Season::Autumn => build_wave_geom(factory, w, gy, 1.4, 19.0),
+                Season::Winter => build_wave_geom(factory, w, gy, 2.1, 17.0),
+            },
+        };
+        let detail_geom = match holiday {
+            Some(Holiday::Xmas) => build_xmas_pines_geom(factory, w),
+            Some(Holiday::VnHoliday) => build_vn_stars_geom(factory, w),
+            _ => None,
+        };
+        *cache = Some(GroundGeometryCache { key, wave_geom, detail_geom });
+    }
+
+    let Some(c) = cache.as_ref() else { return };
+
     unsafe {
-        let wave_ground = |base: u32, ba: f32, wave_amp: f32, step: f32, outline: Option<(u32, f32)>| {
-            let Ok(geom) = factory.CreatePathGeometry() else { return };
-            let Ok(sink) = geom.Open() else { return };
-            sink.BeginFigure(pt(0.0, CANVAS_H), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(pt(0.0, gy));
-            let mut x = 0.0;
-            while x <= w + step {
-                let y = gy - wave_amp + (x * 0.06).sin() * 1.3;
-                sink.AddLine(pt(x, y));
-                x += step;
+        let fill_cached_wave = |base: u32, ba: f32, outline: Option<(u32, f32)>| {
+            let Some(ref geom) = c.wave_geom else { return };
+            if let Ok(b) = make_brush(rt, hex_cf(base, ba)) {
+                rt.FillGeometry(geom, &b, None);
             }
-            sink.AddLine(pt(w, CANVAS_H));
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_ok() {
-                if let Ok(b) = make_brush(rt, hex_cf(base, ba)) {
-                    rt.FillGeometry(&geom, &b, None);
-                }
-                if let Some((oc, oa)) = outline {
-                    if let Ok(sb) = make_brush(rt, hex_cf(oc, oa)) {
-                        rt.DrawGeometry(&geom, &sb, 0.8, None);
-                    }
+            if let Some((oc, oa)) = outline {
+                if let Ok(sb) = make_brush(rt, hex_cf(oc, oa)) {
+                    rt.DrawGeometry(geom, &sb, 0.8, None);
                 }
             }
         };
 
         match holiday {
             Some(Holiday::Xmas) => {
-                wave_ground(if dark { 0xe2e8f0 } else { 0xf8fafc }, if dark { 0.62 } else { 0.94 }, 1.8, 18.0, Some((if dark { 0xffffff } else { 0x94a3b8 }, 0.35)));
+                fill_cached_wave(if dark { 0xe2e8f0 } else { 0xf8fafc }, if dark { 0.62 } else { 0.94 }, Some((if dark { 0xffffff } else { 0x94a3b8 }, 0.35)));
                 if let (Ok(pine), Ok(red)) = (make_brush(rt, hex_cf(0x16a34a, 0.95)), make_brush(rt, hex_cf(0xdc2626, 0.95))) {
+                    if let Some(ref pg) = c.detail_geom {
+                        rt.FillGeometry(pg, &pine, None);
+                    }
                     let mut x = 22.0;
                     while x < w {
-                        fill_poly(factory, rt, &pine, &[(x - 4.0, 73.0), (x, 65.5), (x + 4.0, 73.0)], None);
                         rt.FillEllipse(&el(x + 6.5, 72.5, 1.3, 1.3), &red);
                         x += 78.0;
                     }
@@ -364,7 +518,7 @@ pub fn draw_season_ground(
                 }
             }
             Some(Holiday::Valentine) => {
-                wave_ground(if dark { 0xdb2777 } else { 0xfbcfe8 }, if dark { 0.48 } else { 0.92 }, 1.5, 20.0, Some((0xec4899, 0.45)));
+                fill_cached_wave(if dark { 0xdb2777 } else { 0xfbcfe8 }, if dark { 0.48 } else { 0.92 }, Some((0xec4899, 0.45)));
                 if let Ok(hb) = make_brush(rt, hex_cf(0xec4899, 0.9)) {
                     let mut x = 20.0;
                     while x < w {
@@ -386,7 +540,7 @@ pub fn draw_season_ground(
                 }
             }
             Some(Holiday::Halloween) => {
-                wave_ground(0x581c87, if dark { 0.85 } else { 0.75 }, 1.6, 17.0, Some((0xa855f7, 0.35)));
+                fill_cached_wave(0x581c87, if dark { 0.85 } else { 0.75 }, Some((0xa855f7, 0.35)));
                 if let (Ok(org), Ok(grn)) = (make_brush(rt, hex_cf(0xf97316, 0.95)), make_brush(rt, hex_cf(0x15803d, 0.95))) {
                     let mut x = 28.0;
                     while x < w {
@@ -400,16 +554,14 @@ pub fn draw_season_ground(
                 if let (Ok(bg), Ok(gold)) = (make_brush(rt, hex_cf(0xdc2626, 0.84)), make_brush(rt, hex_cf(0xfacc15, 0.98))) {
                     rt.FillRectangle(&rf(0.0, gy + 0.8, w, CANVAS_H - gy - 0.8), &bg);
                     rt.FillRectangle(&rf(0.0, gy, w, 1.5), &gold);
-                    let mut x = 26.0;
-                    while x < w {
-                        draw_star(factory, rt, x, 72.8, 2.6, 1.1, &gold, None);
-                        x += 58.0;
+                    if let Some(ref sg) = c.detail_geom {
+                        rt.FillGeometry(sg, &gold, None);
                     }
                 }
             }
             None => match season {
                 Season::Spring => {
-                    wave_ground(if dark { 0x16a34a } else { 0x86efac }, if dark { 0.65 } else { 0.92 }, 1.9, 18.0, None);
+                    fill_cached_wave(if dark { 0x16a34a } else { 0x86efac }, if dark { 0.65 } else { 0.92 }, None);
                     if let (Ok(pink), Ok(yel)) = (make_brush(rt, hex_cf(0xf9a8d4, 0.95)), make_brush(rt, hex_cf(0xfde047, 0.95))) {
                         let mut x = 16.0;
                         let mut idx = 0;
@@ -421,7 +573,7 @@ pub fn draw_season_ground(
                     }
                 }
                 Season::Summer => {
-                    wave_ground(if dark { 0xd97706 } else { 0xfde68a }, if dark { 0.58 } else { 0.95 }, 1.2, 21.0, Some((0xffffff, if dark { 0.3 } else { 0.55 })));
+                    fill_cached_wave(if dark { 0xd97706 } else { 0xfde68a }, if dark { 0.58 } else { 0.95 }, Some((0xffffff, if dark { 0.3 } else { 0.55 })));
                     if let Ok(peb) = make_brush(rt, hex_cf(0xb45309, 0.55)) {
                         let mut x = 20.0;
                         while x < w {
@@ -431,20 +583,21 @@ pub fn draw_season_ground(
                     }
                 }
                 Season::Autumn => {
-                    wave_ground(if dark { 0xb45309 } else { 0xd97706 }, if dark { 0.65 } else { 0.78 }, 1.4, 19.0, None);
+                    fill_cached_wave(if dark { 0xb45309 } else { 0xd97706 }, if dark { 0.65 } else { 0.78 }, None);
                     let cols = [0xf59e0b, 0xea580c, 0xdc2626, 0xfacc15];
-                    let mut x = 14.0;
-                    let mut idx = 0;
-                    while x < w {
-                        if let Ok(lb) = make_brush(rt, hex_cf(cols[idx % cols.len()], 0.92)) {
+                    if let Ok(lb) = make_brush(rt, hex_cf(cols[0], 0.92)) {
+                        let mut x = 14.0;
+                        let mut idx = 0;
+                        while x < w {
+                            lb.SetColor(&hex_cf(cols[idx % cols.len()], 0.92));
                             rt.FillEllipse(&el(x, 71.8 + x.cos() * 1.1, 2.4, 1.2), &lb);
+                            idx += 1;
+                            x += 34.0;
                         }
-                        idx += 1;
-                        x += 34.0;
                     }
                 }
                 Season::Winter => {
-                    wave_ground(if dark { 0xdbeafe } else { 0xf8fafc }, if dark { 0.54 } else { 0.94 }, 2.1, 17.0, Some((if dark { 0xffffff } else { 0x94a3b8 }, 0.42)));
+                    fill_cached_wave(if dark { 0xdbeafe } else { 0xf8fafc }, if dark { 0.54 } else { 0.94 }, Some((if dark { 0xffffff } else { 0x94a3b8 }, 0.42)));
                 }
             },
         }
@@ -963,24 +1116,32 @@ pub fn draw_particles_and_popups(
     popups: &[Popup],
 ) {
     unsafe {
-        for p in particles {
-            let Ok(b) = make_brush(rt, hex_cf(p.color, p.life.clamp(0.0, 1.0))) else { continue };
-            match p.kind {
-                ParticleKind::Heart => {
-                    rt.FillEllipse(&el(p.x - 1.5, p.y - 1.5, 1.8, 1.8), &b);
-                    rt.FillEllipse(&el(p.x + 1.5, p.y - 1.5, 1.8, 1.8), &b);
-                    fill_poly(&d.factory, rt, &b, &[(p.x - 3.2, p.y - 0.8), (p.x + 3.2, p.y - 0.8), (p.x, p.y + 3.2)], None);
-                }
-                ParticleKind::Spark => {
-                    rt.FillEllipse(&el(p.x, p.y, 2.0, 2.0), &b);
+        if !particles.is_empty() {
+            if let Ok(b) = make_brush(rt, hex_cf(0xffffff, 1.0)) {
+                for p in particles {
+                    b.SetColor(&hex_cf(p.color, p.life.clamp(0.0, 1.0)));
+                    match p.kind {
+                        ParticleKind::Heart => {
+                            rt.FillEllipse(&el(p.x - 1.5, p.y - 1.5, 1.8, 1.8), &b);
+                            rt.FillEllipse(&el(p.x + 1.5, p.y - 1.5, 1.8, 1.8), &b);
+                            fill_poly(&d.factory, rt, &b, &[(p.x - 3.2, p.y - 0.8), (p.x + 3.2, p.y - 0.8), (p.x, p.y + 3.2)], None);
+                        }
+                        ParticleKind::Spark => {
+                            rt.FillEllipse(&el(p.x, p.y, 2.0, 2.0), &b);
+                        }
+                    }
                 }
             }
         }
-        if let Ok(fmt) = d.text_format(10.0, true, TextAlign::Center) {
-            for pp in popups {
-                if let Ok(b) = make_brush(rt, hex_cf(pp.color, pp.life.clamp(0.0, 1.0))) {
+        if !popups.is_empty() {
+            if let (Ok(fmt), Ok(b)) = (
+                d.text_format(12.0, true, TextAlign::Center),
+                make_brush(rt, hex_cf(0xffffff, 1.0)),
+            ) {
+                for pp in popups {
+                    b.SetColor(&hex_cf(pp.color, pp.life.clamp(0.0, 1.0)));
                     let wtext: Vec<u16> = pp.text.encode_utf16().collect();
-                    rt.DrawText(&wtext, &fmt, &rf(pp.x - 60.0, pp.y - 10.0, 120.0, 20.0), &b, Default::default(), Default::default());
+                    rt.DrawText(&wtext, &fmt, &rf(pp.x - 68.0, pp.y - 12.0, 136.0, 24.0), &b, Default::default(), Default::default());
                 }
             }
         }
