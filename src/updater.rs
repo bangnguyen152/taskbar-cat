@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateManifest {
     pub version: String,
     pub download_url: String,
@@ -16,10 +16,35 @@ pub struct UpdateManifest {
 pub enum UpdateState {
     Idle,
     Checking,
-    UpToDate,
-    Downloading(u8),
+    UpToDate {
+        current: String,
+    },
+    Available(UpdateManifest),
+    Downloading {
+        version: String,
+        downloaded: u64,
+        total: u64,
+    },
+    Verifying {
+        version: String,
+    },
+    Installing {
+        version: String,
+    },
     Ready(String),
     Error(String),
+}
+
+pub fn cache_bust_url(url: &str) -> String {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if url.contains('?') {
+        format!("{url}&t={ts}")
+    } else {
+        format!("{url}?t={ts}")
+    }
 }
 
 pub fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
@@ -119,11 +144,10 @@ pub fn spawn_detached(exe_path: &Path) -> std::io::Result<std::process::Child> {
 }
 
 #[cfg(windows)]
-pub fn spawn_update_flow(
+pub fn spawn_check_flow(
     manifest_url: String,
     current_version: String,
     shared: Arc<Mutex<UpdateState>>,
-    notify_hwnd_raw: isize,
 ) {
     std::thread::spawn(move || {
         let set = |st: UpdateState| {
@@ -132,7 +156,8 @@ pub fn spawn_update_flow(
             }
         };
         set(UpdateState::Checking);
-        let bytes = match fetch_https_bytes(&manifest_url) {
+        let url = cache_bust_url(&manifest_url);
+        let bytes = match fetch_https_bytes(&url) {
             Ok(b) => b,
             Err(e) => {
                 set(UpdateState::Error(e));
@@ -147,28 +172,59 @@ pub fn spawn_update_flow(
                 return;
             }
         };
-        if !is_newer_version(&current_version, &manifest.version) {
-            set(UpdateState::UpToDate);
-            return;
-        }
         if let Err(e) = validate_https_url(&manifest.download_url) {
             set(UpdateState::Error(e));
             return;
         }
-        set(UpdateState::Downloading(35));
-        let exe_bytes = match fetch_https_bytes(&manifest.download_url) {
+        if !is_newer_version(&current_version, &manifest.version) {
+            set(UpdateState::UpToDate { current: current_version });
+            return;
+        }
+        set(UpdateState::Available(manifest));
+    });
+}
+
+#[cfg(windows)]
+pub fn spawn_download_flow(
+    manifest: UpdateManifest,
+    shared: Arc<Mutex<UpdateState>>,
+    notify_hwnd_raw: isize,
+) {
+    std::thread::spawn(move || {
+        let set = |st: UpdateState| {
+            if let Ok(mut g) = shared.lock() {
+                *g = st;
+            }
+        };
+        if let Err(e) = validate_https_url(&manifest.download_url) {
+            set(UpdateState::Error(e));
+            return;
+        }
+        let ver = manifest.version.clone();
+        set(UpdateState::Downloading { version: ver.clone(), downloaded: 0, total: 0 });
+        let shared_prog = Arc::clone(&shared);
+        let ver_prog = ver.clone();
+        let exe_bytes = match fetch_https_bytes_with_progress(&manifest.download_url, move |dl, tot| {
+            if let Ok(mut g) = shared_prog.lock() {
+                *g = UpdateState::Downloading {
+                    version: ver_prog.clone(),
+                    downloaded: dl,
+                    total: tot,
+                };
+            }
+        }) {
             Ok(b) => b,
             Err(e) => {
                 set(UpdateState::Error(e));
                 return;
             }
         };
-        set(UpdateState::Downloading(75));
+        set(UpdateState::Verifying { version: ver.clone() });
         if let Err(e) = verify_sha256(&exe_bytes, &manifest.sha256) {
             set(UpdateState::Error(e));
             return;
         }
-        set(UpdateState::Downloading(92));
+        set(UpdateState::Installing { version: ver.clone() });
         let Ok(cur_exe) = std::env::current_exe() else {
             set(UpdateState::Error("Không xác định được đường dẫn .exe hiện tại.".to_string()));
             return;
@@ -177,7 +233,9 @@ pub fn spawn_update_flow(
             set(UpdateState::Error(e));
             return;
         }
-        set(UpdateState::Ready(manifest.version));
+        set(UpdateState::Ready(ver));
+        // Brief pause so the user sees the 100% completion state before smooth relaunch.
+        std::thread::sleep(std::time::Duration::from_millis(450));
         // Main thread performs clean shutdown, releases mutex, then spawns detached updated exe.
         if notify_hwnd_raw != 0 {
             unsafe {
@@ -195,12 +253,20 @@ pub fn spawn_update_flow(
 
 #[cfg(windows)]
 pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
+    fetch_https_bytes_with_progress(url, |_, _| {})
+}
+
+#[cfg(windows)]
+pub fn fetch_https_bytes_with_progress<F: FnMut(u64, u64)>(
+    url: &str,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::{
         WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
         WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
         WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+        WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
     validate_https_url(url)?;
@@ -222,6 +288,7 @@ pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
     let whost = to_w(host);
     let wpath = to_w(path);
     let verb = to_w("GET");
+    let headers = to_w("Cache-Control: no-cache\r\nPragma: no-cache\r\n");
 
     unsafe {
         let session = WinHttpOpen(
@@ -253,10 +320,11 @@ pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
             let _ = WinHttpCloseHandle(session);
             return Err("Không tạo được yêu cầu HTTPS.".to_string());
         }
-        let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+        let ok = WinHttpSendRequest(req, Some(&headers[..headers.len() - 1]), None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(req, std::ptr::null_mut()).is_ok();
         let mut out = Vec::new();
         let mut err = None;
+        let mut total_bytes: u64 = 0;
         if !ok {
             err = Some("Không thể tải dữ liệu cập nhật (HTTPS).".to_string());
         } else {
@@ -273,9 +341,28 @@ pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
             .is_ok();
             if qok && status != 200 {
                 err = Some(format!("Máy chủ cập nhật trả về HTTP {status}."));
+            } else {
+                let mut cl_buf = [0u16; 32];
+                let mut cl_len = (cl_buf.len() * 2) as u32;
+                if WinHttpQueryHeaders(
+                    req,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    PCWSTR::null(),
+                    Some(cl_buf.as_mut_ptr() as *mut _),
+                    &mut cl_len,
+                    std::ptr::null_mut(),
+                )
+                .is_ok()
+                {
+                    let n = (cl_len as usize) / 2;
+                    let s = String::from_utf16_lossy(&cl_buf[..n.min(cl_buf.len())]);
+                    total_bytes = s.trim().trim_end_matches('\0').parse::<u64>().unwrap_or(0);
+                }
             }
         }
         if err.is_none() {
+            let mut last_reported: u64 = 0;
+            on_progress(0, total_bytes);
             loop {
                 let mut avail = 0u32;
                 if WinHttpQueryDataAvailable(req, &mut avail).is_err() {
@@ -293,10 +380,19 @@ pub fn fetch_https_bytes(url: &str) -> Result<Vec<u8>, String> {
                 }
                 buf.truncate(read as usize);
                 out.extend_from_slice(&buf);
+                let cur = out.len() as u64;
+                if cur.saturating_sub(last_reported) >= 32 * 1024 || (total_bytes > 0 && cur >= total_bytes) {
+                    last_reported = cur;
+                    on_progress(cur, total_bytes);
+                }
                 if out.len() > 32 * 1024 * 1024 {
                     err = Some("Tệp cập nhật vượt quá giới hạn an toàn (32 MB).".to_string());
                     break;
                 }
+            }
+            if err.is_none() {
+                let final_len = out.len() as u64;
+                on_progress(final_len, total_bytes.max(final_len));
             }
         }
         let _ = WinHttpCloseHandle(req);

@@ -51,7 +51,6 @@ pub enum PanelState {
     Normal,
     Empty,
     Updating,
-    Error,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +59,8 @@ pub enum PanelAction {
     OpenCatsTab,
     ToggleTheme,
     CheckUpdate,
+    StartUpdateDownload,
+    RetryUpdate,
     Close,
     SelectTab(PanelTab),
     SetCatCount(usize),
@@ -566,9 +567,10 @@ impl ControlPanel {
             self.sync_ime_inputs();
             redraw = true;
         }
-        if allow_bg_anim {
+        if allow_bg_anim || self.view_state == PanelState::Updating {
             self.bg_time += dt;
-            if self.last_bg_draw.elapsed() >= Duration::from_millis(33) {
+            let interval_ms = if self.view_state == PanelState::Updating { 20 } else { 33 };
+            if self.last_bg_draw.elapsed() >= Duration::from_millis(interval_ms) {
                 redraw = true;
             }
         }
@@ -1306,39 +1308,322 @@ impl ControlPanel {
                     self.hits.push(HitRect { x: 36.0, y: 330.0, w: 180.0, h: 34.0, action: PanelAction::BackToNormal });
                 }
                 PanelState::Updating => {
-                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &b_card);
-                    let pct = match upd_state { UpdateState::Downloading(p) => *p, UpdateState::Ready(_) => 100, _ => 42 };
-                    if let Ok(wb) = make_brush(&rt, warn) {
-                        draw_text("CẬP NHẬT", 36.0, 200.0, 240.0, 22.0, 12.0, true, TextAlign::Left, &wb);
-                    }
-                    let title = match upd_state {
-                        UpdateState::UpToDate => format!("Bạn đang dùng bản mới nhất (v{})", env!("CARGO_PKG_VERSION")),
-                        UpdateState::Ready(v) => format!("Sẵn sàng cập nhật v{v}"),
-                        _ => format!("Đang kiểm tra / tải ({pct}%)"),
+                    let cur_ver = env!("CARGO_PKG_VERSION");
+                    let t = self.bg_time;
+
+                    // Determine visual theme & step index for the unified Update Center
+                    let (is_err, is_ok, is_busy, step_idx, target_ver) = match upd_state {
+                        UpdateState::Idle | UpdateState::Checking => (false, false, true, 0usize, None),
+                        UpdateState::UpToDate { .. } => (false, true, false, 4usize, None),
+                        UpdateState::Available(m) => (false, false, false, 1usize, Some(m.version.as_str())),
+                        UpdateState::Downloading { version, .. } => (false, false, true, 1usize, Some(version.as_str())),
+                        UpdateState::Verifying { version } => (false, false, true, 2usize, Some(version.as_str())),
+                        UpdateState::Installing { version } => (false, false, true, 3usize, Some(version.as_str())),
+                        UpdateState::Ready(v) => (false, true, false, 4usize, Some(v.as_str())),
+                        UpdateState::Error(_) => (true, false, false, 0usize, None),
                     };
-                    draw_text(&title, 36.0, 228.0, PANEL_W - 72.0, 28.0, 15.8, true, TextAlign::Left, &b_ink);
-                    rt.FillRoundedRectangle(&rrf(36.0, 268.0, PANEL_W - 72.0, 10.0, 5.0), &b_track);
-                    rt.FillRoundedRectangle(&rrf(36.0, 268.0, (PANEL_W - 72.0) * (pct as f32 / 100.0), 10.0, 5.0), &b_acc);
-                    draw_text("Kiểm tra HTTPS + đối chiếu SHA-256 + thay file nguyên tử", 36.0, 288.0, PANEL_W - 72.0, 36.0, 12.0, false, TextAlign::Left, &b_mut);
-                    rt.FillRoundedRectangle(&rrf(36.0, 336.0, 136.0, 34.0, 17.0), &b_elev);
-                    draw_text("Đóng", 36.0, 336.0, 136.0, 34.0, 12.0, true, TextAlign::Center, &b_ink);
-                    self.hits.push(HitRect { x: 36.0, y: 336.0, w: 136.0, h: 34.0, action: PanelAction::BackToNormal });
-                }
-                PanelState::Error => {
-                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &b_card);
-                    if let Ok(eb) = make_brush(&rt, err_c) {
-                        rt.DrawRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 434.0, 16.0), &eb, 1.0, None);
-                        draw_text("LỖI CẬP NHẬT", 36.0, 200.0, 240.0, 22.0, 12.0, true, TextAlign::Left, &eb);
-                    }
-                    let msg = match upd_state {
-                        UpdateState::Error(e) => e.as_str(),
-                        _ => "Không thể kết nối hoặc mã băm SHA-256 không khớp.",
+
+                    let status_col = if is_err {
+                        err_c
+                    } else if is_ok {
+                        hex_cf(0x34d399, 1.0)
+                    } else {
+                        hex_cf(accent, 1.0)
                     };
-                    draw_text(msg, 36.0, 230.0, PANEL_W - 72.0, 74.0, 12.8, true, TextAlign::Left, &b_ink);
-                    draw_text("Bản hiện tại và lịch nhắc của bạn hoàn toàn an toàn.", 36.0, 310.0, PANEL_W - 72.0, 28.0, 12.0, false, TextAlign::Left, &b_mut);
-                    rt.FillRoundedRectangle(&rrf(36.0, 348.0, 136.0, 34.0, 17.0), &b_acc);
-                    draw_text("Đóng", 36.0, 348.0, 136.0, 34.0, 12.0, true, TextAlign::Center, &b_afg);
-                    self.hits.push(HitRect { x: 36.0, y: 348.0, w: 136.0, h: 34.0, action: PanelAction::BackToNormal });
+                    let b_st = make_brush(&rt, status_col).unwrap_or_else(|_| b_acc.clone());
+                    let b_st_soft = make_brush(
+                        &rt,
+                        D2D1_COLOR_F {
+                            r: status_col.r,
+                            g: status_col.g,
+                            b: status_col.b,
+                            a: if dark { 0.16 } else { 0.12 },
+                        },
+                    )
+                    .unwrap_or_else(|_| b_asoft.clone());
+
+                    // 1. Top Hero Card (y = 76..190)
+                    rt.FillRoundedRectangle(&rrf(16.0, 76.0, PANEL_W - 32.0, 114.0, 16.0), &b_card);
+                    rt.DrawRoundedRectangle(
+                        &rrf(16.0, 76.0, PANEL_W - 32.0, 114.0, 16.0),
+                        if is_err || is_ok { &b_st } else { &b_bd },
+                        if is_err || is_ok { 0.9 } else { 0.7 },
+                        None,
+                    );
+
+                    // Animated circular status emblem on left (center 64, 133)
+                    let ecx = 64.0f32;
+                    let ecy = 133.0f32;
+                    let pulse = 1.0 + 0.05 * (t * 3.2).sin();
+                    rt.FillEllipse(&el(ecx, ecy, 29.0 * pulse, 29.0 * pulse), &b_st_soft);
+                    rt.DrawEllipse(&el(ecx, ecy, 25.0, 25.0), &b_bd, 1.0, None);
+
+                    if is_busy {
+                        // Smooth spinning arc ring (14 segments)
+                        let segs = 14;
+                        let base_a = t * 4.4;
+                        for k in 0..segs {
+                            let frac = k as f32 / segs as f32;
+                            let a0 = base_a + frac * 3.8;
+                            let a1 = a0 + 0.28;
+                            let p0 = crate::renderer::pt(ecx + a0.cos() * 25.0, ecy + a0.sin() * 25.0);
+                            let p1 = crate::renderer::pt(ecx + a1.cos() * 25.0, ecy + a1.sin() * 25.0);
+                            if let Ok(sb) = make_brush(
+                                &rt,
+                                D2D1_COLOR_F {
+                                    r: status_col.r,
+                                    g: status_col.g,
+                                    b: status_col.b,
+                                    a: (0.2 + 0.8 * frac).clamp(0.0, 1.0),
+                                },
+                            ) {
+                                rt.DrawLine(p0, p1, &sb, 2.8, &renderer.stroke_round);
+                            }
+                        }
+                        // Inner download arrow
+                        rt.DrawLine(crate::renderer::pt(ecx, ecy - 8.0), crate::renderer::pt(ecx, ecy + 7.0), &b_st, 2.2, &renderer.stroke_round);
+                        rt.DrawLine(crate::renderer::pt(ecx - 6.0, ecy + 2.0), crate::renderer::pt(ecx, ecy + 8.0), &b_st, 2.2, &renderer.stroke_round);
+                        rt.DrawLine(crate::renderer::pt(ecx + 6.0, ecy + 2.0), crate::renderer::pt(ecx, ecy + 8.0), &b_st, 2.2, &renderer.stroke_round);
+                    } else if is_ok {
+                        rt.FillEllipse(&el(ecx, ecy, 22.0, 22.0), &b_st);
+                        rt.DrawLine(crate::renderer::pt(ecx - 8.0, ecy + 1.0), crate::renderer::pt(ecx - 2.0, ecy + 7.0), &b_wht, 2.6, &renderer.stroke_round);
+                        rt.DrawLine(crate::renderer::pt(ecx - 2.0, ecy + 7.0), crate::renderer::pt(ecx + 9.0, ecy - 6.0), &b_wht, 2.6, &renderer.stroke_round);
+                    } else if is_err {
+                        rt.FillEllipse(&el(ecx, ecy, 22.0, 22.0), &b_st);
+                        rt.DrawLine(crate::renderer::pt(ecx, ecy - 8.0), crate::renderer::pt(ecx, ecy + 2.0), &b_wht, 2.8, &renderer.stroke_round);
+                        rt.FillEllipse(&el(ecx, ecy + 7.5, 1.8, 1.8), &b_wht);
+                    } else {
+                        // Update available: happy bouncing cat emblem!
+                        let bounce = ((t * 4.0).sin().abs()) * 3.5;
+                        draw_style_cat(&rt, renderer, active_cat.style_idx, active_cat.pal_idx, ecx, ecy + 18.0 - bounce, 0.78, 1.0, t, CatMood::Happy, 0.0, 0.0, dark, false);
+                    }
+
+                    // Hero text + version pill comparison
+                    let (kicker, headline) = match upd_state {
+                        UpdateState::Idle | UpdateState::Checking => ("TRUNG TÂM CẬP NHẬT", "Đang kiểm tra phiên bản mới..."),
+                        UpdateState::Available(_) => ("CÓ BẢN CẬP NHẬT MỚI", "Sẵn sàng nâng cấp ngay"),
+                        UpdateState::Downloading { .. } => ("ĐANG TẢI XUỐNG", "Đang tải tệp cài đặt qua HTTPS"),
+                        UpdateState::Verifying { .. } => ("ĐANG XÁC THỰC", "Đối chiếu chữ ký SHA-256"),
+                        UpdateState::Installing { .. } => ("ĐANG CÀI ĐẶT", "Thay thế tệp nguyên tử an toàn"),
+                        UpdateState::Ready(_) => ("HOÀN TẤT", "Cập nhật xong — đang khởi động lại"),
+                        UpdateState::UpToDate { .. } => ("ĐÃ MỚI NHẤT", "Bạn đang dùng phiên bản mới nhất"),
+                        UpdateState::Error(_) => ("CẬP NHẬT THẤT BẠI", "Không thể hoàn tất cập nhật"),
+                    };
+                    draw_text(kicker, 108.0, 92.0, 340.0, 16.0, 10.5, true, TextAlign::Left, &b_st);
+                    draw_text(headline, 108.0, 110.0, 356.0, 26.0, 16.0, true, TextAlign::Left, &b_ink);
+
+                    // Version comparison pills
+                    rt.FillRoundedRectangle(&rrf(108.0, 144.0, 74.0, 24.0, 12.0), &b_track);
+                    draw_mono(&format!("v{cur_ver}"), 108.0, 144.0, 74.0, 24.0, 11.2, true, TextAlign::Center, &b_mut);
+                    if let Some(nv) = target_ver {
+                        draw_text("→", 184.0, 144.0, 22.0, 24.0, 13.0, true, TextAlign::Center, &b_mut);
+                        rt.FillRoundedRectangle(&rrf(208.0, 144.0, 82.0, 24.0, 12.0), &b_st_soft);
+                        rt.DrawRoundedRectangle(&rrf(208.0, 144.0, 82.0, 24.0, 12.0), &b_st, 0.8, None);
+                        draw_mono(&format!("v{nv}"), 208.0, 144.0, 82.0, 24.0, 11.4, true, TextAlign::Center, &b_st);
+                    } else if is_ok {
+                        rt.FillRoundedRectangle(&rrf(190.0, 144.0, 98.0, 24.0, 12.0), &b_st_soft);
+                        draw_text("✓ Mới nhất", 190.0, 144.0, 98.0, 24.0, 11.0, true, TextAlign::Center, &b_grn);
+                    } else if is_busy {
+                        draw_text("GitHub Releases · HTTPS", 192.0, 144.0, 220.0, 24.0, 11.2, false, TextAlign::Left, &b_mut);
+                    }
+
+                    // 2. 4-Step Visual Pipeline Stepper (y = 198..258)
+                    rt.FillRoundedRectangle(&rrf(16.0, 198.0, PANEL_W - 32.0, 60.0, 14.0), &b_card);
+                    rt.DrawRoundedRectangle(&rrf(16.0, 198.0, PANEL_W - 32.0, 60.0, 14.0), &b_bd, 0.6, None);
+                    let steps = ["Kiểm tra", "Tải về", "SHA-256", "Cài đặt"];
+                    let sx0 = 66.0f32;
+                    let s_span = (PANEL_W - 132.0) / 3.0;
+                    let sy = 219.0f32;
+                    // Connector lines
+                    for i in 0..3 {
+                        let x1 = sx0 + (i as f32) * s_span + 11.0;
+                        let x2 = sx0 + ((i + 1) as f32) * s_span - 11.0;
+                        let done = !is_err && step_idx > i;
+                        rt.DrawLine(
+                            crate::renderer::pt(x1, sy),
+                            crate::renderer::pt(x2, sy),
+                            if done { &b_grn } else { &b_track },
+                            2.4,
+                            &renderer.stroke_round,
+                        );
+                    }
+                    for (i, slbl) in steps.iter().enumerate() {
+                        let nx = sx0 + (i as f32) * s_span;
+                        let done = !is_err && step_idx > i;
+                        let active = !is_err && step_idx == i && (is_busy || matches!(upd_state, UpdateState::Available(_)));
+                        if done {
+                            rt.FillEllipse(&el(nx, sy, 9.5, 9.5), &b_grn);
+                            draw_text("✓", nx - 8.0, sy - 8.0, 16.0, 16.0, 9.5, true, TextAlign::Center, &b_wht);
+                        } else if active {
+                            let rp = 12.0 + 2.0 * (t * 4.5).sin();
+                            rt.FillEllipse(&el(nx, sy, rp, rp), &b_asoft);
+                            rt.FillEllipse(&el(nx, sy, 8.5, 8.5), &b_acc);
+                            draw_mono(&format!("{}", i + 1), nx - 8.0, sy - 8.0, 16.0, 16.0, 9.2, true, TextAlign::Center, &b_afg);
+                        } else {
+                            rt.FillEllipse(&el(nx, sy, 8.5, 8.5), &b_track);
+                            draw_mono(&format!("{}", i + 1), nx - 8.0, sy - 8.0, 16.0, 16.0, 9.0, false, TextAlign::Center, &b_mut);
+                        }
+                        draw_text(
+                            slbl,
+                            nx - 42.0,
+                            234.0,
+                            84.0,
+                            18.0,
+                            10.6,
+                            done || active,
+                            TextAlign::Center,
+                            if done { &b_grn } else if active { &b_ink } else { &b_mut },
+                        );
+                    }
+
+                    // 3. Context Detail Card (y = 266..440)
+                    rt.FillRoundedRectangle(&rrf(16.0, 266.0, PANEL_W - 32.0, 174.0, 16.0), &b_card);
+                    rt.DrawRoundedRectangle(
+                        &rrf(16.0, 266.0, PANEL_W - 32.0, 174.0, 16.0),
+                        if is_err { &b_st } else { &b_bd },
+                        0.7,
+                        None,
+                    );
+
+                    match upd_state {
+                        UpdateState::Available(m) => {
+                            draw_text(&format!("Có gì mới ở v{}", m.version), 32.0, 278.0, 260.0, 22.0, 13.0, true, TextAlign::Left, &b_ink);
+                            rt.FillRoundedRectangle(&rrf(354.0, 278.0, 110.0, 21.0, 10.5), &b_asoft);
+                            draw_text("HTTPS · SHA-256", 354.0, 278.0, 110.0, 21.0, 9.8, true, TextAlign::Center, &b_acc);
+
+                            rt.FillRoundedRectangle(&rrf(30.0, 308.0, PANEL_W - 60.0, 96.0, 11.0), &b_elev);
+                            let notes = if m.notes.trim().is_empty() {
+                                "Cải thiện hiệu năng, độ mượt và sửa lỗi nhỏ."
+                            } else {
+                                m.notes.trim()
+                            };
+                            draw_text(notes, 42.0, 316.0, PANEL_W - 84.0, 80.0, 12.0, false, TextAlign::Left, &b_ink);
+                            draw_text("Cấu hình, tên các bé mèo & lịch nhắc của bạn sẽ được giữ nguyên.", 32.0, 412.0, PANEL_W - 64.0, 20.0, 11.0, false, TextAlign::Left, &b_mut);
+                        }
+                        UpdateState::Downloading { downloaded, total, .. } => {
+                            let pct = if *total > 0 {
+                                ((*downloaded as f32 / *total as f32) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            draw_text("Tiến độ tải xuống", 32.0, 286.0, 200.0, 22.0, 12.8, true, TextAlign::Left, &b_ink);
+                            draw_mono(&format!("{:.0}%", pct), 360.0, 284.0, 104.0, 24.0, 15.0, true, TextAlign::Right, &b_acc);
+
+                            // Progress bar track + fill + animated shimmer
+                            let bx = 32.0f32;
+                            let by = 320.0f32;
+                            let bw = PANEL_W - 64.0;
+                            rt.FillRoundedRectangle(&rrf(bx, by, bw, 12.0, 6.0), &b_track);
+                            let fw = if *total > 0 { (bw * (pct / 100.0)).max(12.0) } else { bw * 0.35 };
+                            let fx = if *total > 0 { bx } else { bx + ((t * 180.0) % (bw - fw)) };
+                            rt.FillRoundedRectangle(&rrf(fx, by, fw, 12.0, 6.0), &b_acc);
+                            if *total > 0 && fw > 36.0 {
+                                let shim_x = bx + ((t * 210.0) % (fw - 28.0));
+                                if let Ok(sh) = make_brush(&rt, hex_cf(0xffffff, 0.32)) {
+                                    rt.FillRoundedRectangle(&rrf(shim_x, by + 2.0, 28.0, 8.0, 4.0), &sh);
+                                }
+                            }
+                            let dl_mb = (*downloaded as f64) / (1024.0 * 1024.0);
+                            let stat = if *total > 0 {
+                                let tot_mb = (*total as f64) / (1024.0 * 1024.0);
+                                format!("{dl_mb:.2} MB / {tot_mb:.2} MB")
+                            } else {
+                                format!("Đã tải {dl_mb:.2} MB...")
+                            };
+                            draw_mono(&stat, 32.0, 344.0, 240.0, 20.0, 11.8, true, TextAlign::Left, &b_mut);
+                            draw_text("GitHub Releases", 290.0, 344.0, 174.0, 20.0, 11.2, false, TextAlign::Right, &b_mut);
+                            draw_text("Sau khi tải xong, app sẽ tự đối chiếu SHA-256 và thay file nguyên tử có bản sao lưu.", 32.0, 382.0, PANEL_W - 64.0, 40.0, 11.4, false, TextAlign::Left, &b_mut);
+                        }
+                        UpdateState::Idle | UpdateState::Checking | UpdateState::Verifying { .. } | UpdateState::Installing { .. } => {
+                            let (st_title, st_desc, fixed_pct) = match upd_state {
+                                UpdateState::Verifying { .. } => ("Đang kiểm tra mã băm SHA-256", "Đảm bảo tệp tải về nguyên vẹn, không bị chỉnh sửa trước khi cài.", Some(86.0f32)),
+                                UpdateState::Installing { .. } => ("Đang hoán đổi tệp an toàn", "Tự động sao lưu bản cũ (.bak) và thay thế tệp thực thi mới.", Some(96.0f32)),
+                                _ => ("Đang kết nối GitHub Releases", "Kiểm tra manifest.json mới nhất qua kết nối HTTPS bảo mật...", None),
+                            };
+                            draw_text(st_title, 32.0, 290.0, PANEL_W - 64.0, 22.0, 13.0, true, TextAlign::Left, &b_ink);
+                            let bx = 32.0f32;
+                            let by = 326.0f32;
+                            let bw = PANEL_W - 64.0;
+                            rt.FillRoundedRectangle(&rrf(bx, by, bw, 10.0, 5.0), &b_track);
+                            if let Some(p) = fixed_pct {
+                                rt.FillRoundedRectangle(&rrf(bx, by, bw * (p / 100.0), 10.0, 5.0), &b_acc);
+                            } else {
+                                let seg_w = bw * 0.32;
+                                let u = (t * 0.85) % 1.0;
+                                let ease = 0.5 - 0.5 * (u * std::f32::consts::TAU).cos();
+                                rt.FillRoundedRectangle(&rrf(bx + ease * (bw - seg_w), by, seg_w, 10.0, 5.0), &b_acc);
+                            }
+                            draw_text(st_desc, 32.0, 354.0, PANEL_W - 64.0, 56.0, 11.8, false, TextAlign::Left, &b_mut);
+                        }
+                        UpdateState::Ready(v) => {
+                            draw_text(&format!("Đã cài đặt thành công v{v}!"), 32.0, 290.0, PANEL_W - 64.0, 24.0, 13.5, true, TextAlign::Left, &b_grn);
+                            rt.FillRoundedRectangle(&rrf(32.0, 326.0, PANEL_W - 64.0, 10.0, 5.0), &b_grn);
+                            draw_text("Ứng dụng sẽ tự đóng và mở lại phiên bản mới trong giây lát. Mọi cài đặt đều được giữ nguyên.", 32.0, 354.0, PANEL_W - 64.0, 56.0, 11.8, false, TextAlign::Left, &b_mut);
+                        }
+                        UpdateState::UpToDate { .. } => {
+                            let rows = [
+                                ("Phiên bản hiện tại", format!("v{cur_ver}")),
+                                ("Nguồn cập nhật", "GitHub Releases (HTTPS)".to_string()),
+                                ("Cơ chế bảo mật", "SHA-256 · Hoàn tác tự động".to_string()),
+                            ];
+                            for (i, (k, v)) in rows.iter().enumerate() {
+                                let ry = 282.0 + (i as f32) * 46.0;
+                                rt.FillRoundedRectangle(&rrf(30.0, ry, PANEL_W - 60.0, 38.0, 10.0), &b_elev);
+                                draw_text(k, 42.0, ry, 180.0, 38.0, 11.8, false, TextAlign::Left, &b_mut);
+                                draw_text(v, 224.0, ry, 230.0, 38.0, 12.0, true, TextAlign::Right, &b_ink);
+                            }
+                        }
+                        UpdateState::Error(msg) => {
+                            draw_text("Chi tiết lỗi", 32.0, 280.0, 200.0, 20.0, 12.2, true, TextAlign::Left, &b_st);
+                            rt.FillRoundedRectangle(&rrf(30.0, 306.0, PANEL_W - 60.0, 86.0, 11.0), &b_st_soft);
+                            draw_text(msg, 42.0, 314.0, PANEL_W - 84.0, 70.0, 11.8, true, TextAlign::Left, &b_ink);
+                            draw_text("Bản hiện tại, tên các bé mèo và lịch nhắc của bạn hoàn toàn an toàn.", 32.0, 404.0, PANEL_W - 64.0, 24.0, 11.2, false, TextAlign::Left, &b_mut);
+                        }
+                    }
+
+                    // 4. Bottom Action Bar (y = 452..494)
+                    match upd_state {
+                        UpdateState::Available(_) => {
+                            rt.FillRoundedRectangle(&rrf(16.0, 452.0, 268.0, 40.0, 20.0), &b_acc);
+                            draw_text("Cập nhật ngay", 16.0, 452.0, 268.0, 40.0, 13.0, true, TextAlign::Center, &b_afg);
+                            self.hits.push(HitRect { x: 16.0, y: 452.0, w: 268.0, h: 40.0, action: PanelAction::StartUpdateDownload });
+
+                            rt.FillRoundedRectangle(&rrf(294.0, 452.0, 186.0, 40.0, 20.0), &b_elev);
+                            rt.DrawRoundedRectangle(&rrf(294.0, 452.0, 186.0, 40.0, 20.0), &b_bd, 0.7, None);
+                            draw_text("Để sau", 294.0, 452.0, 186.0, 40.0, 12.5, true, TextAlign::Center, &b_ink);
+                            self.hits.push(HitRect { x: 294.0, y: 452.0, w: 186.0, h: 40.0, action: PanelAction::BackToNormal });
+                        }
+                        UpdateState::Error(_) => {
+                            rt.FillRoundedRectangle(&rrf(16.0, 452.0, 226.0, 40.0, 20.0), &b_acc);
+                            draw_text("Thử lại", 16.0, 452.0, 226.0, 40.0, 13.0, true, TextAlign::Center, &b_afg);
+                            self.hits.push(HitRect { x: 16.0, y: 452.0, w: 226.0, h: 40.0, action: PanelAction::RetryUpdate });
+
+                            rt.FillRoundedRectangle(&rrf(252.0, 452.0, 228.0, 40.0, 20.0), &b_elev);
+                            rt.DrawRoundedRectangle(&rrf(252.0, 452.0, 228.0, 40.0, 20.0), &b_bd, 0.7, None);
+                            draw_text("Quay lại", 252.0, 452.0, 228.0, 40.0, 12.5, true, TextAlign::Center, &b_ink);
+                            self.hits.push(HitRect { x: 252.0, y: 452.0, w: 228.0, h: 40.0, action: PanelAction::BackToNormal });
+                        }
+                        UpdateState::UpToDate { .. } => {
+                            rt.FillRoundedRectangle(&rrf(16.0, 452.0, 226.0, 40.0, 20.0), &b_elev);
+                            rt.DrawRoundedRectangle(&rrf(16.0, 452.0, 226.0, 40.0, 20.0), &b_bd, 0.7, None);
+                            draw_text("Kiểm tra lại", 16.0, 452.0, 226.0, 40.0, 12.5, true, TextAlign::Center, &b_ink);
+                            self.hits.push(HitRect { x: 16.0, y: 452.0, w: 226.0, h: 40.0, action: PanelAction::RetryUpdate });
+
+                            rt.FillRoundedRectangle(&rrf(252.0, 452.0, 228.0, 40.0, 20.0), &b_acc);
+                            draw_text("Quay lại", 252.0, 452.0, 228.0, 40.0, 13.0, true, TextAlign::Center, &b_afg);
+                            self.hits.push(HitRect { x: 252.0, y: 452.0, w: 228.0, h: 40.0, action: PanelAction::BackToNormal });
+                        }
+                        UpdateState::Ready(_) => {
+                            rt.FillRoundedRectangle(&rrf(16.0, 452.0, PANEL_W - 32.0, 40.0, 20.0), &b_st_soft);
+                            draw_text("Đang khởi động lại phiên bản mới...", 16.0, 452.0, PANEL_W - 32.0, 40.0, 12.5, true, TextAlign::Center, &b_grn);
+                        }
+                        _ => {
+                            rt.FillRoundedRectangle(&rrf(16.0, 452.0, PANEL_W - 32.0, 40.0, 20.0), &b_elev);
+                            rt.DrawRoundedRectangle(&rrf(16.0, 452.0, PANEL_W - 32.0, 40.0, 20.0), &b_bd, 0.7, None);
+                            draw_text("Ẩn xuống nền", 16.0, 452.0, PANEL_W - 32.0, 40.0, 12.5, true, TextAlign::Center, &b_ink);
+                            self.hits.push(HitRect { x: 16.0, y: 452.0, w: PANEL_W - 32.0, h: 40.0, action: PanelAction::BackToNormal });
+                        }
+                    }
                 }
             }
 

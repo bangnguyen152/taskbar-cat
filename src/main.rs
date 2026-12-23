@@ -212,9 +212,6 @@ impl AppState {
         };
         let dark = self.is_dark();
         let upd = self.upd_state.lock().map(|g| g.clone()).unwrap_or(UpdateState::Idle);
-        if matches!(upd, UpdateState::Error(_)) && self.panel.view_state == PanelState::Updating {
-            self.panel.view_state = PanelState::Error;
-        }
         self.panel.render(
             &self.renderer,
             &self.cfg,
@@ -283,9 +280,35 @@ impl AppState {
                 self.cfg.theme_mode = if self.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
                 self.save();
             }
-            PanelAction::CheckUpdate => {
+            PanelAction::CheckUpdate | PanelAction::RetryUpdate => {
                 self.panel.view_state = PanelState::Updating;
-                self.start_update_check();
+                let busy = self
+                    .upd_state
+                    .lock()
+                    .map(|g| {
+                        matches!(
+                            *g,
+                            UpdateState::Checking
+                                | UpdateState::Downloading { .. }
+                                | UpdateState::Verifying { .. }
+                                | UpdateState::Installing { .. }
+                                | UpdateState::Ready(_)
+                        )
+                    })
+                    .unwrap_or(false);
+                if !busy {
+                    self.start_update_check();
+                }
+            }
+            PanelAction::StartUpdateDownload => {
+                let manifest = self.upd_state.lock().ok().and_then(|g| match &*g {
+                    UpdateState::Available(m) => Some(m.clone()),
+                    _ => None,
+                });
+                if let Some(m) = manifest {
+                    let notify_hwnd_raw = self.overlays.first().map(|o| o.hwnd.0 as isize).unwrap_or(0);
+                    updater::spawn_download_flow(m, Arc::clone(&self.upd_state), notify_hwnd_raw);
+                }
             }
             PanelAction::Close => {
                 self.close_panel_smooth(600);
@@ -494,7 +517,16 @@ impl AppState {
                 self.cfg.first_run = false;
                 self.panel.view_state = PanelState::Normal;
                 if let Ok(mut g) = self.upd_state.lock() {
-                    *g = UpdateState::Idle;
+                    let keep = matches!(
+                        *g,
+                        UpdateState::Downloading { .. }
+                            | UpdateState::Verifying { .. }
+                            | UpdateState::Installing { .. }
+                            | UpdateState::Ready(_)
+                    );
+                    if !keep {
+                        *g = UpdateState::Idle;
+                    }
                 }
                 self.save();
             }
@@ -508,17 +540,11 @@ impl AppState {
         let url = self.cfg.update_manifest_url.trim().to_string();
         if url.is_empty() {
             if let Ok(mut g) = self.upd_state.lock() {
-                *g = UpdateState::UpToDate;
+                *g = UpdateState::UpToDate { current: APP_VERSION.to_string() };
             }
             return;
         }
-        let notify_hwnd_raw = self.overlays.first().map(|o| o.hwnd.0 as isize).unwrap_or(0);
-        updater::spawn_update_flow(
-            url,
-            APP_VERSION.to_string(),
-            Arc::clone(&self.upd_state),
-            notify_hwnd_raw,
-        );
+        updater::spawn_check_flow(url, APP_VERSION.to_string(), Arc::clone(&self.upd_state));
     }
 
     fn on_one_second(&mut self) {
