@@ -179,6 +179,7 @@ impl ReminderBubble {
         cat_x_logical: f32,
         dpi: u32,
         rem: &ActiveReminder,
+        cat_name: &str,
         dark: bool,
         accent: u32,
     ) {
@@ -199,7 +200,8 @@ impl ReminderBubble {
         self.x = x;
         self.y = y;
 
-        let key = (false, rem.title.clone(), rem.rep.clone(), rem.msg.clone(), dark, accent, dpi);
+        let header = format!("{cat_name} · {}", rem.title);
+        let key = (false, header.clone(), rem.rep.clone(), rem.msg.clone(), dark, accent, dpi);
         let needs_draw = !self.visible || resized || self.last_render_key.as_ref() != Some(&key);
 
         if needs_draw {
@@ -237,7 +239,7 @@ impl ReminderBubble {
                             rt.DrawText(&wt, &fmt, &rf(x, y, w, h), b, Default::default(), Default::default());
                         }
                     };
-                    draw_t(&rem.title, 14.0, 10.0, 196.0, 20.0, 11.8, true, TextAlign::Left, &bacc);
+                    draw_t(&header, 14.0, 10.0, 196.0, 20.0, 11.5, true, TextAlign::Left, &bacc);
                     draw_t(&rem.rep, 212.0, 10.0, 78.0, 20.0, 10.8, false, TextAlign::Right, &bmut);
                     draw_t(&rem.msg, 14.0, 32.0, BUBBLE_W - 28.0, 34.0, 12.8, true, TextAlign::Left, &bink);
 

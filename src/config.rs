@@ -76,10 +76,24 @@ impl Default for RepeatMode {
     }
 }
 
+pub const MAX_CAT_NAME_CHARS: usize = 16;
+
+pub fn sanitize_cat_name(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_CAT_NAME_CHARS)
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CatSlotConfig {
     pub style_idx: usize,
     pub pal_idx: usize,
+    #[serde(default)]
+    pub name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,9 +160,9 @@ impl Default for AppConfig {
             cat_count: 1,
             selected_slot: 0,
             cats: [
-                CatSlotConfig { style_idx: 1, pal_idx: 0 }, // Fluent
-                CatSlotConfig { style_idx: 2, pal_idx: 0 }, // Chibi
-                CatSlotConfig { style_idx: 0, pal_idx: 0 }, // Pixel
+                CatSlotConfig { style_idx: 1, pal_idx: 0, name: String::new() }, // Fluent
+                CatSlotConfig { style_idx: 2, pal_idx: 0, name: String::new() }, // Chibi
+                CatSlotConfig { style_idx: 0, pal_idx: 0, name: String::new() }, // Pixel
             ],
             speed: 1.15,
             mouse_mode: MouseMode::Normal,
@@ -199,6 +213,16 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn cat_name(&self, slot: usize) -> String {
+        let idx = slot.min(self.cats.len().saturating_sub(1));
+        let trimmed = self.cats[idx].name.trim();
+        if trimmed.is_empty() {
+            format!("Bé {}", idx + 1)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
     pub fn sanitize(&mut self) {
         self.cat_count = self.cat_count.clamp(1, 3);
         if self.selected_slot >= self.cat_count {
@@ -207,6 +231,7 @@ impl AppConfig {
         for c in &mut self.cats {
             c.style_idx %= crate::styles::STYLES.len();
             c.pal_idx %= crate::styles::STYLES[c.style_idx].pals.len();
+            c.name = sanitize_cat_name(&c.name);
         }
         self.speed = self.speed.clamp(0.5, 2.4);
         self.countdown_hours = self.countdown_hours.min(23);
@@ -330,5 +355,26 @@ mod tests {
         assert_eq!(path, exe_dir.join("config.json"));
         let _ = fs::remove_dir_all(&exe_dir);
         let _ = fs::remove_dir_all(&appdata_dir);
+    }
+
+    #[test]
+    fn cat_names_sanitize_and_fallback() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.cat_name(0), "Bé 1");
+        assert_eq!(cfg.cat_name(2), "Bé 3");
+
+        cfg.cats[0].name = "  Mochi Mướp\n  ".to_string();
+        cfg.cats[1].name = "Tên Mèo Quá Dài Hơn Mười Sáu Ký Tự".to_string();
+        cfg.cats[2].name = "   ".to_string();
+        cfg.sanitize();
+
+        assert_eq!(cfg.cat_name(0), "Mochi Mướp");
+        assert_eq!(cfg.cats[1].name.chars().count(), MAX_CAT_NAME_CHARS);
+        assert_eq!(cfg.cat_name(2), "Bé 3");
+
+        // Backward compatibility: JSON without "name" field in cats still parses cleanly.
+        let legacy = r#"{"cats":[{"style_idx":1,"pal_idx":0},{"style_idx":2,"pal_idx":0},{"style_idx":0,"pal_idx":0}]}"#;
+        let parsed: AppConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.cat_name(0), "Bé 1");
     }
 }

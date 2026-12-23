@@ -58,10 +58,13 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects, PeekMessageW,
     PostQuitMessage, RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE,
-    QS_ALLINPUT, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    QS_ALLINPUT, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
+
+const EN_KILLFOCUS: u16 = 0x0200;
+const EN_CHANGE: u16 = 0x0300;
 
 const HOTKEY_MEETING: i32 = 1;
 const TIMER_ONE_SEC: usize = 1;
@@ -138,8 +141,14 @@ impl AppState {
         self.toggle_panel_at(None);
     }
 
+    fn sync_cat_name_field(&mut self) {
+        let name = self.cfg.cats[self.cfg.selected_slot].name.clone();
+        self.panel.set_cat_name_input(&name);
+    }
+
     fn open_panel_at(&mut self, anchor_x: Option<f32>, activate: bool) {
         let Some(tb) = self.primary_taskbar().cloned() else { return };
+        self.sync_cat_name_field();
         self.panel.begin_open(tb.bar_rect, tb.dpi, &self.renderer, anchor_x, activate);
         self.panel_leave_timer = 0.0;
         self.render_panel();
@@ -149,6 +158,14 @@ impl AppState {
 
     fn close_panel_smooth(&mut self, suppress_hover_ms: u64) {
         if self.panel.is_open_or_opening() {
+            if self.panel.tab == PanelTab::Cats {
+                let s = self.cfg.selected_slot;
+                let nm = self.panel.read_cat_name_input();
+                if self.cfg.cats[s].name != nm {
+                    self.cfg.cats[s].name = nm;
+                    self.save();
+                }
+            }
             self.panel.begin_close();
             self.panel_closed_at = Instant::now();
             if suppress_hover_ms > 0 {
@@ -260,6 +277,7 @@ impl AppState {
             PanelAction::OpenCatsTab => {
                 self.panel.view_state = PanelState::Normal;
                 self.panel.tab = PanelTab::Cats;
+                self.sync_cat_name_field();
             }
             PanelAction::ToggleTheme => {
                 self.cfg.theme_mode = if self.is_dark() { ThemeMode::Light } else { ThemeMode::Dark };
@@ -273,17 +291,37 @@ impl AppState {
                 self.close_panel_smooth(600);
                 return;
             }
-            PanelAction::SelectTab(tb) => self.panel.tab = tb,
+            PanelAction::SelectTab(tb) => {
+                if self.panel.tab == PanelTab::Cats && tb != PanelTab::Cats {
+                    let s = self.cfg.selected_slot;
+                    let nm = self.panel.read_cat_name_input();
+                    if self.cfg.cats[s].name != nm {
+                        self.cfg.cats[s].name = nm;
+                        self.save();
+                    }
+                }
+                self.panel.tab = tb;
+                if tb == PanelTab::Cats {
+                    self.sync_cat_name_field();
+                }
+            }
             PanelAction::SetCatCount(n) => {
                 self.cfg.cat_count = n.clamp(1, 3);
                 if self.cfg.selected_slot >= self.cfg.cat_count {
                     self.cfg.selected_slot = 0;
                 }
+                self.sync_cat_name_field();
                 self.save();
             }
             PanelAction::SelectSlot(i) => {
                 if i < self.cfg.cat_count {
+                    if self.panel.tab == PanelTab::Cats {
+                        let prev = self.cfg.selected_slot;
+                        let nm = self.panel.read_cat_name_input();
+                        self.cfg.cats[prev].name = nm;
+                    }
                     self.cfg.selected_slot = i;
+                    self.sync_cat_name_field();
                     self.save();
                 }
             }
@@ -303,6 +341,16 @@ impl AppState {
                 self.sim.cats[s].trigger_jump(10.0);
                 let cx = self.sim.cats[s].x;
                 self.sim.emit_burst(cx, sim::FOOT_Y - 22.0, sim::ParticleKind::Spark, 6, accent);
+                self.save();
+            }
+            PanelAction::SaveCatName => {
+                let s = self.cfg.selected_slot;
+                let nm = self.panel.read_cat_name_input();
+                self.cfg.cats[s].name = nm;
+                self.sync_cat_name_field();
+                self.sim.cats[s].trigger_jump(9.0);
+                let cx = self.sim.cats[s].x;
+                self.sim.emit_burst(cx, sim::FOOT_Y - 22.0, sim::ParticleKind::Heart, 4, accent);
                 self.save();
             }
             PanelAction::SetSpeed(sp) => {
@@ -568,7 +616,8 @@ impl AppState {
         let editing_or_busy = self.panel.drag_speed
             || self.panel.view_state == PanelState::Updating
             || focused == self.panel.edit_time
-            || focused == self.panel.edit_text;
+            || focused == self.panel.edit_text
+            || focused == self.panel.edit_cat_name;
 
         if in_panel || in_bridge || over_house || editing_or_busy {
             self.panel_leave_timer = 0.0;
@@ -629,11 +678,12 @@ impl AppState {
                 let max_slot = self.cfg.cat_count.saturating_sub(1);
                 if let Some(rem) = self.sim.active_reminder.clone() {
                     let ci = rem.cat_idx.min(max_slot);
-                    self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &rem, dark, accent);
+                    let cname = self.cfg.cat_name(ci);
+                    self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &rem, &cname, dark, accent);
                 } else if let Some(q) = self.sim.ambient_quote.clone() {
                     let ci = q.cat_idx.min(max_slot);
                     let st_name = STYLES[self.sim.cats[ci].style_idx % STYLES.len()].name;
-                    let speaker = format!("Bé {} · {st_name}", ci + 1);
+                    let speaker = format!("{} · {st_name}", self.cfg.cat_name(ci));
                     self.bubble.show_quote_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &speaker, &q.text, dark, accent);
                 } else {
                     self.bubble.hide();
@@ -948,7 +998,8 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         if let Some(app) = b.as_mut() {
                             let is_child = other == app.panel.hwnd
                                 || other == app.panel.edit_time
-                                || other == app.panel.edit_text;
+                                || other == app.panel.edit_text
+                                || other == app.panel.edit_cat_name;
                             if !is_child && app.panel.is_open_or_opening() {
                                 app.close_panel_smooth(0);
                             }
@@ -965,6 +1016,32 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         if let Some(app) = b.as_mut() {
                             if app.panel.is_open_or_opening() {
                                 app.close_panel_smooth(500);
+                            }
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let ctrl = HWND(lparam.0 as *mut _);
+            let code = ((wparam.0 >> 16) & 0xffff) as u16;
+            if code == EN_CHANGE || code == EN_KILLFOCUS {
+                APP.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            if ctrl == app.panel.edit_cat_name && !app.panel.syncing_cat_name {
+                                let s = app.cfg.selected_slot;
+                                let nm = app.panel.read_cat_name_input();
+                                if app.cfg.cats[s].name != nm {
+                                    app.cfg.cats[s].name = nm;
+                                    if code == EN_KILLFOCUS {
+                                        app.save();
+                                    }
+                                    app.render_panel();
+                                } else if code == EN_KILLFOCUS {
+                                    app.save();
+                                }
                             }
                         }
                     }

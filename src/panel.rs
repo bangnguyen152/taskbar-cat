@@ -66,6 +66,7 @@ pub enum PanelAction {
     SelectSlot(usize),
     SelectPalette(usize),
     SelectStyle(usize),
+    SaveCatName,
     SetSpeed(f32),
     ResetSpeed,
     SetMouseMode(MouseMode),
@@ -157,6 +158,8 @@ pub struct ControlPanel {
     pub hwnd: HWND,
     pub edit_time: HWND,
     pub edit_text: HWND,
+    pub edit_cat_name: HWND,
+    pub syncing_cat_name: bool,
     pub edit_font: HFONT,
     pub brush_edit_dark: HBRUSH,
     pub brush_edit_light: HBRUSH,
@@ -177,7 +180,7 @@ pub struct ControlPanel {
     pub drag_speed: bool,
     ripples: Vec<PanelRipple>,
     press_flash: Option<PressFlash>,
-    ime_applied: Option<(bool, i32)>,
+    ime_applied: Option<(u8, i32)>,
     last_font_scale_pct: i32,
     last_dark: Option<bool>,
     hits: Vec<HitRect>,
@@ -255,12 +258,40 @@ impl ControlPanel {
                 None,
             )?
         };
+        let edit_cat_name = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD
+                    | WS_BORDER
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                0,
+                0,
+                294,
+                24,
+                hwnd,
+                None,
+                hinst,
+                None,
+            )?
+        };
         let (edit_font, brush_edit_dark, brush_edit_light) = unsafe {
             let font = make_edit_font(scale);
             let _ = SendMessageW(edit_time, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = SendMessageW(edit_text, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            let _ = SendMessageW(edit_cat_name, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            // EM_SETLIMITTEXT = 0x00C5
+            let _ = SendMessageW(
+                edit_cat_name,
+                0x00C5,
+                WPARAM(crate::config::MAX_CAT_NAME_CHARS),
+                LPARAM(0),
+            );
             let _ = ShowWindow(edit_time, SW_HIDE);
             let _ = ShowWindow(edit_text, SW_HIDE);
+            let _ = ShowWindow(edit_cat_name, SW_HIDE);
             // #272b33 in BGR = 0x00332b27
             let bd = CreateSolidBrush(COLORREF(0x00332b27));
             let bl = CreateSolidBrush(COLORREF(0x00ffffff));
@@ -272,6 +303,8 @@ impl ControlPanel {
             hwnd,
             edit_time,
             edit_text,
+            edit_cat_name,
+            syncing_cat_name: false,
             edit_font,
             brush_edit_dark,
             brush_edit_light,
@@ -292,7 +325,7 @@ impl ControlPanel {
             drag_speed: false,
             ripples: Vec::new(),
             press_flash: None,
-            ime_applied: Some((false, (scale * 100.0).round() as i32)),
+            ime_applied: Some((0, (scale * 100.0).round() as i32)),
             last_font_scale_pct: (scale * 100.0).round() as i32,
             last_dark: None,
             hits: Vec::new(),
@@ -331,6 +364,23 @@ impl ControlPanel {
         unsafe {
             let _ = SetWindowTextW(self.edit_text, PCWSTR(w!("").as_ptr()));
         }
+    }
+
+    pub fn read_cat_name_input(&self) -> String {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetWindowTextW(self.edit_cat_name, &mut buf) };
+        let raw = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        crate::config::sanitize_cat_name(&raw)
+    }
+
+    pub fn set_cat_name_input(&mut self, name: &str) {
+        self.syncing_cat_name = true;
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        wide.push(0);
+        unsafe {
+            let _ = SetWindowTextW(self.edit_cat_name, PCWSTR(wide.as_ptr()));
+        }
+        self.syncing_cat_name = false;
     }
 
     pub fn position_above_tray(&mut self, bar_rect: RECT, dpi: u32, renderer: &D2DRenderer, anchor_x_logical: Option<f32>) {
@@ -553,13 +603,21 @@ impl ControlPanel {
     }
 
     pub fn sync_ime_inputs(&mut self) {
-        let show = self.visible
+        let can_show = self.visible
             && self.anim_target > 0.5
             && self.anim_open >= 0.92
-            && self.view_state == PanelState::Normal
-            && self.tab == PanelTab::Rem;
+            && self.view_state == PanelState::Normal;
+        let mode: u8 = if !can_show {
+            0
+        } else {
+            match self.tab {
+                PanelTab::Rem => 1,
+                PanelTab::Cats => 2,
+                PanelTab::Ctrl => 0,
+            }
+        };
         let scale_pct = (self.scale * 100.0).round() as i32;
-        let key = (show, scale_pct);
+        let key = (mode, scale_pct);
         if self.ime_applied == Some(key) {
             return;
         }
@@ -573,11 +631,12 @@ impl ControlPanel {
                 self.edit_font = nf;
                 let _ = SendMessageW(self.edit_time, WM_SETFONT, WPARAM(nf.0 as usize), LPARAM(1));
                 let _ = SendMessageW(self.edit_text, WM_SETFONT, WPARAM(nf.0 as usize), LPARAM(1));
+                let _ = SendMessageW(self.edit_cat_name, WM_SETFONT, WPARAM(nf.0 as usize), LPARAM(1));
                 if !old.0.is_null() {
                     let _ = DeleteObject(old);
                 }
             }
-            if show {
+            if mode == 1 {
                 let tx = (16.0 * self.scale).round() as i32;
                 let ty = (436.0 * self.scale).round() as i32;
                 let tw = (74.0 * self.scale).round() as i32;
@@ -603,11 +662,30 @@ impl ControlPanel {
                     th,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+                let _ = ShowWindow(self.edit_cat_name, SW_HIDE);
                 let _ = ShowWindow(self.edit_time, SW_SHOWNA);
                 let _ = ShowWindow(self.edit_text, SW_SHOWNA);
+            } else if mode == 2 {
+                let nx = (84.0 * self.scale).round() as i32;
+                let ny = (149.0 * self.scale).round() as i32;
+                let nw = (294.0 * self.scale).round() as i32;
+                let nh = (24.0 * self.scale).round() as i32;
+                let _ = SetWindowPos(
+                    self.edit_cat_name,
+                    HWND::default(),
+                    nx,
+                    ny,
+                    nw,
+                    nh,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.edit_time, SW_HIDE);
+                let _ = ShowWindow(self.edit_text, SW_HIDE);
+                let _ = ShowWindow(self.edit_cat_name, SW_SHOWNA);
             } else {
                 let _ = ShowWindow(self.edit_time, SW_HIDE);
                 let _ = ShowWindow(self.edit_text, SW_HIDE);
+                let _ = ShowWindow(self.edit_cat_name, SW_HIDE);
             }
         }
     }
@@ -861,12 +939,15 @@ impl ControlPanel {
                         rt.FillRectangle(&rf(26.0, 162.0, PANEL_W - 52.0, 0.7), &b_bd);
 
                         draw_text("Số bé trên taskbar", 26.0, 123.0, 180.0, 16.0, 11.0, false, TextAlign::Left, &b_mut);
+                        let active_name = cfg.cat_name(cfg.selected_slot);
                         let summary = if cfg.cat_count > 1 {
-                            format!("Đang chỉnh: Bé {} ({})", cfg.selected_slot + 1, st.name)
+                            format!("Đang chỉnh: {active_name} ({})", st.name)
+                        } else if !active_cat.name.trim().is_empty() {
+                            format!("{active_name} · {} · {}", st.name, st.pals[active_cat.pal_idx].name)
                         } else {
                             format!("{} · {}", st.name, st.pals[active_cat.pal_idx].name)
                         };
-                        draw_text(&summary, 26.0, 140.0, 200.0, 19.0, 11.8, true, TextAlign::Left, &b_ink);
+                        draw_text(&summary, 26.0, 140.0, 290.0, 19.0, 11.8, true, TextAlign::Left, &b_ink);
                         if cfg.cat_count > 1 {
                             for i in 0..cfg.cat_count {
                                 let sx = 228.0 + (i as f32) * 33.0;
@@ -1038,33 +1119,51 @@ impl ControlPanel {
                         self.hits.push(HitRect { x: 255.0, y: 490.0, w: 225.0, h: 25.0, action: PanelAction::CycleSeason });
                     }
                     PanelTab::Cats => {
-                        draw_text(&format!("Gán cho: Bé {} · {}", cfg.selected_slot + 1, st.name), 16.0, 118.0, 290.0, 26.0, 12.5, true, TextAlign::Left, &b_acc);
+                        let active_name = cfg.cat_name(cfg.selected_slot);
+                        draw_text(&format!("Gán cho: {active_name} · {}", st.name), 16.0, 116.0, 260.0, 24.0, 12.2, true, TextAlign::Left, &b_acc);
+                        let pill_w = 60.0f32;
+                        let pill_gap = 6.0f32;
+                        let start_x = PANEL_W - 16.0 - (cfg.cat_count as f32) * pill_w - ((cfg.cat_count.saturating_sub(1)) as f32) * pill_gap;
                         for i in 0..cfg.cat_count {
-                            let sx = 318.0 + (i as f32) * 56.0;
+                            let sx = start_x + (i as f32) * (pill_w + pill_gap);
                             let sel = i == cfg.selected_slot;
-                            rt.FillRoundedRectangle(&rrf(sx, 119.0, 50.0, 24.0, 12.0), if sel { &b_acc } else { &b_card });
-                            draw_text(&format!("Bé {}", i + 1), sx, 119.0, 50.0, 24.0, 11.0, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
-                            self.hits.push(HitRect { x: sx, y: 119.0, w: 50.0, h: 24.0, action: PanelAction::SelectSlot(i) });
+                            let nm = cfg.cat_name(i);
+                            let short_nm: String = if nm.chars().count() > 7 {
+                                format!("{}…", nm.chars().take(6).collect::<String>())
+                            } else {
+                                nm
+                            };
+                            rt.FillRoundedRectangle(&rrf(sx, 116.0, pill_w, 24.0, 12.0), if sel { &b_acc } else { &b_card });
+                            draw_text(&short_nm, sx + 2.0, 116.0, pill_w - 4.0, 24.0, 10.6, true, TextAlign::Center, if sel { &b_afg } else { &b_mut });
+                            self.hits.push(HitRect { x: sx, y: 116.0, w: pill_w, h: 24.0, action: PanelAction::SelectSlot(i) });
                         }
+                        // Inline cat name editor bar (native Win32 EDIT sits at x=84..378, y=149..173)
+                        rt.FillRoundedRectangle(&rrf(16.0, 144.0, PANEL_W - 32.0, 34.0, 11.0), &b_card);
+                        rt.DrawRoundedRectangle(&rrf(16.0, 144.0, PANEL_W - 32.0, 34.0, 11.0), &b_bd, 0.7, None);
+                        draw_text("Tên bé", 26.0, 144.0, 54.0, 34.0, 11.6, true, TextAlign::Left, &b_mut);
+                        rt.FillRoundedRectangle(&rrf(386.0, 149.0, 84.0, 24.0, 10.0), &b_acc);
+                        draw_text("Lưu tên", 386.0, 149.0, 84.0, 24.0, 11.2, true, TextAlign::Center, &b_afg);
+                        self.hits.push(HitRect { x: 386.0, y: 149.0, w: 84.0, h: 24.0, action: PanelAction::SaveCatName });
+
                         // 5×3 grid of all 15 cat styles
                         let gap = 6.0f32;
                         let cell_w = (PANEL_W - 32.0 - 4.0 * gap) / 5.0;
-                        let cell_h = 100.0f32;
+                        let cell_h = 90.0f32;
                         for (i, s) in STYLES.iter().enumerate() {
                             let col = i % 5;
                             let row = i / 5;
                             let cx = 16.0 + (col as f32) * (cell_w + gap);
-                            let cy = 152.0 + (row as f32) * (cell_h + gap);
+                            let cy = 184.0 + (row as f32) * (cell_h + gap);
                             let sel = i == active_cat.style_idx;
                             rt.FillRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 13.0), if sel { &b_asoft } else { &b_card });
                             rt.DrawRoundedRectangle(&rrf(cx, cy, cell_w, cell_h, 13.0), if sel { &b_acc } else { &b_bd }, if sel { 1.6 } else { 0.7 }, None);
-                            draw_mono(&format!("{:02}", i + 1), cx + 6.0, cy + 4.0, 24.0, 15.0, 10.0, true, TextAlign::Left, &b_mut);
+                            draw_mono(&format!("{:02}", i + 1), cx + 6.0, cy + 3.0, 24.0, 14.0, 9.8, true, TextAlign::Left, &b_mut);
                             if sel {
-                                rt.FillEllipse(&el(cx + cell_w - 11.0, cy + 11.0, 7.0, 7.0), &b_acc);
-                                draw_text("✓", cx + cell_w - 18.0, cy + 4.0, 14.0, 14.0, 9.5, true, TextAlign::Center, &b_afg);
+                                rt.FillEllipse(&el(cx + cell_w - 11.0, cy + 10.0, 6.8, 6.8), &b_acc);
+                                draw_text("✓", cx + cell_w - 18.0, cy + 3.0, 14.0, 14.0, 9.2, true, TextAlign::Center, &b_afg);
                             }
-                            draw_style_cat(&rt, renderer, i, 0, cx + cell_w * 0.5, cy + 72.0, 0.96, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, false);
-                            draw_text(s.name, cx + 2.0, cy + 77.0, cell_w - 4.0, 19.0, 11.0, sel, TextAlign::Center, if sel { &b_ink } else { &b_mut });
+                            draw_style_cat(&rt, renderer, i, 0, cx + cell_w * 0.5, cy + 63.0, 0.90, 1.0, 0.4, CatMood::Sit, 0.0, 0.0, dark, false);
+                            draw_text(s.name, cx + 2.0, cy + 69.0, cell_w - 4.0, 18.0, 10.8, sel, TextAlign::Center, if sel { &b_ink } else { &b_mut });
                             self.hits.push(HitRect { x: cx, y: cy, w: cell_w, h: cell_h, action: PanelAction::SelectStyle(i) });
                         }
                         // Bottom color bar
@@ -1315,6 +1414,7 @@ impl Drop for ControlPanel {
             }
             let _ = DestroyWindow(self.edit_time);
             let _ = DestroyWindow(self.edit_text);
+            let _ = DestroyWindow(self.edit_cat_name);
             let _ = DestroyWindow(self.hwnd);
         }
     }
