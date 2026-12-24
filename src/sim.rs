@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, MouseMode, ReminderItem, RepeatMode};
+use crate::config::{AppConfig, MouseMode, ReminderItem, RepeatMode, bond_level, ALL_DAYS};
 use crate::seasons::{holiday_meta, resolve_season_mode, Holiday, Season, ToyKind};
 use crate::styles::STYLES;
 
@@ -38,6 +38,7 @@ pub struct CatState {
     pub idx: usize,
     pub style_idx: usize,
     pub pal_idx: usize,
+    pub charm: u8,
     pub x: f32,
     pub vx: f32,
     pub dir: f32,
@@ -70,9 +71,10 @@ impl CatState {
             idx,
             style_idx,
             pal_idx,
+            charm: 0,
             x: start_x,
             vx: 0.0,
-            dir: if idx % 2 == 0 { 1.0 } else { -1.0 },
+            dir: if idx.is_multiple_of(2) { 1.0 } else { -1.0 },
             mood: CatMood::Walk,
             mood_timer: 2.0 + (idx as f32) * 0.6,
             t: (idx as f32) * 1.3,
@@ -254,6 +256,63 @@ pub fn add_minutes_hhmm(hhmm: &str, add: u32) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PomoPhase {
+    Work,
+    Break,
+    LongBreak,
+}
+
+impl PomoPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            PomoPhase::Work => "Tập trung",
+            PomoPhase::Break => "Nghỉ ngắn",
+            PomoPhase::LongBreak => "Nghỉ dài",
+        }
+    }
+
+    pub fn seconds(self, cfg: &AppConfig) -> u32 {
+        60 * match self {
+            PomoPhase::Work => cfg.pomo_work as u32,
+            PomoPhase::Break => cfg.pomo_break as u32,
+            PomoPhase::LongBreak => cfg.pomo_break as u32 * 3,
+        }
+    }
+}
+
+pub const POMO_ROUNDS: u32 = 4;
+const MAX_QUEUED: usize = 20;
+/// Reminders missed for longer than this (e.g. laptop closed overnight) are not replayed.
+const CATCH_UP_MIN: i64 = 12 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TickResult {
+    /// Something new became visible, so play the alert sound.
+    pub alert: bool,
+    /// Config changed and must be saved.
+    pub changed: bool,
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
+fn day_number(y: i32, mo: u32, d: u32) -> i64 {
+    let y = if mo <= 2 { y - 1 } else { y } as i64;
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((mo as i64 + 9) % 12) + 2) / 5 + d as i64 - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// 0 = Monday.
+fn weekday(day: i64) -> u32 {
+    (day + 3).rem_euclid(7) as u32
+}
+
+fn minute_of_day(hhmm: &str) -> Option<i64> {
+    let (h, m) = hhmm.split_once(':')?;
+    Some(h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?)
+}
+
 pub struct Simulation {
     pub cats: [CatState; 3],
     pub gaps: Vec<Gap>,
@@ -274,6 +333,13 @@ pub struct Simulation {
     pub eye_running: bool,
     pub eye_sec: u32,
     pub active_reminder: Option<ActiveReminder>,
+    pub queued: std::collections::VecDeque<ActiveReminder>,
+    last_minute: Option<i64>,
+    pub pomo_phase: PomoPhase,
+    pub pomo_running: bool,
+    pub pomo_sec: u32,
+    pub pomo_done: u32,
+    pub bond_gain: [u32; 3],
     pub ambient_quote: Option<AmbientQuote>,
     pub quote_cooldown: f32,
     pub time_sec: f32,
@@ -307,6 +373,13 @@ impl Simulation {
             eye_running: false,
             eye_sec: 20 * 60,
             active_reminder: None,
+            queued: Default::default(),
+            last_minute: None,
+            pomo_phase: PomoPhase::Work,
+            pomo_running: false,
+            pomo_sec: PomoPhase::Work.seconds(cfg),
+            pomo_done: 0,
+            bond_gain: [0; 3],
             ambient_quote: None,
             quote_cooldown: 38.0,
             time_sec: 0.0,
@@ -317,6 +390,7 @@ impl Simulation {
     pub fn sync_cats_from_config(&mut self, cfg: &AppConfig) {
         for i in 0..3 {
             self.cats[i].style_idx = cfg.cats[i].style_idx % STYLES.len();
+            self.cats[i].charm = cfg.cats[i].charm;
             self.cats[i].pal_idx = cfg.cats[i].pal_idx % STYLES[self.cats[i].style_idx].pals.len();
         }
     }
@@ -378,7 +452,7 @@ impl Simulation {
     }
 
     pub fn is_house_hit(&self, logical_w: f32, custom_x: Option<f32>, lx: f32, ly: f32) -> bool {
-        (lx - self.house_x(logical_w, custom_x)).abs() <= 19.0 && ly >= FOOT_Y - 30.0 && ly <= CANVAS_H
+        (lx - self.house_x(logical_w, custom_x)).abs() <= 19.0 && (FOOT_Y - 30.0..=CANVAS_H).contains(&ly)
     }
 
     pub fn nearest_gap_index(&self, x: f32) -> usize {
@@ -518,6 +592,7 @@ impl Simulation {
             let word = STYLES[self.cats[i].style_idx].word;
             self.emit_burst(cx, FOOT_Y - 24.0, ParticleKind::Heart, if did_jump { 3 } else { 1 }, accent);
             if did_jump {
+                self.bond_gain[i] += 1;
                 self.add_popup(cx, FOOT_Y - 36.0, word, accent);
             }
             return true;
@@ -525,21 +600,31 @@ impl Simulation {
         false
     }
 
+    pub fn is_focusing(&self) -> bool {
+        self.pomo_running && self.pomo_phase == PomoPhase::Work
+    }
+
+    /// Shows the reminder now, or queues it behind the current one / until meeting mode ends.
     pub fn trigger_reminder(&mut self, title: impl Into<String>, msg: impl Into<String>, rep: impl Into<String>, cat_count: usize, accent: u32) {
-        if self.meeting_mode {
-            return;
+        let msg = msg.into();
+        let rem = ActiveReminder { cat_idx: 0, title: title.into(), raw_text: msg.clone(), msg, rep: rep.into() };
+        if self.queued.len() < MAX_QUEUED {
+            self.queued.push_back(rem);
         }
+        self.show_next_reminder(cat_count, accent);
+    }
+
+    /// Returns true when a queued reminder became visible.
+    pub fn show_next_reminder(&mut self, cat_count: usize, accent: u32) -> bool {
+        if self.meeting_mode || self.active_reminder.is_some() {
+            return false;
+        }
+        let Some(mut rem) = self.queued.pop_front() else { return false };
         let count = cat_count.clamp(1, 3);
         let chosen = (self.rng.next_f32() * count as f32) as usize % count;
-        let msg = msg.into();
+        rem.cat_idx = chosen;
         self.ambient_quote = None;
-        self.active_reminder = Some(ActiveReminder {
-            cat_idx: chosen,
-            title: title.into(),
-            raw_text: msg.clone(),
-            msg,
-            rep: rep.into(),
-        });
+        self.active_reminder = Some(rem);
         if !self.is_inside_gap(self.cats[chosen].x) {
             let ni = self.nearest_gap_index(self.cats[chosen].x);
             self.start_crossing(chosen, ni);
@@ -547,83 +632,162 @@ impl Simulation {
         self.cats[chosen].trigger_jump(9.0);
         let cx = self.cats[chosen].x;
         self.emit_burst(cx, FOOT_Y - 22.0, ParticleKind::Spark, 6, accent);
+        true
+    }
+
+    pub fn dismiss_reminder(&mut self, cat_count: usize, accent: u32) {
+        self.active_reminder = None;
+        self.show_next_reminder(cat_count, accent);
+    }
+
+    /// Entering a meeting puts the visible reminder back in the queue instead of losing it.
+    pub fn set_meeting(&mut self, on: bool, cat_count: usize, accent: u32) -> bool {
+        self.meeting_mode = on;
+        if on {
+            if let Some(rem) = self.active_reminder.take() {
+                self.queued.push_front(rem);
+            }
+            return false;
+        }
+        self.show_next_reminder(cat_count, accent)
     }
 
     pub fn snooze_active_reminder(&mut self, cfg: &mut AppConfig, now_hhmm: &str, accent: u32) {
         if let Some(rem) = self.active_reminder.take() {
-            let next = add_minutes_hhmm(now_hhmm, 5);
             let id = cfg.next_rem_id;
             cfg.next_rem_id += 1;
             cfg.reminders.push(ReminderItem {
                 id,
-                time: next,
-                text: format!("{} (hoãn)", rem.raw_text),
+                time: add_minutes_hhmm(now_hhmm, 5),
+                text: rem.raw_text,
                 repeat: RepeatMode::Once,
                 on: true,
                 fired_key: String::new(),
+                days: ALL_DAYS,
+                snoozed: true,
             });
             cfg.reminders.sort_by(|a, b| a.time.cmp(&b.time));
             let cx = self.cats[rem.cat_idx.min(2)].x;
             self.add_popup(cx, 34.0, "+5 phút", accent);
+            self.show_next_reminder(cfg.cat_count, accent);
         }
     }
 
-    // Returns true if a notification sound should be played.
+    pub fn reset_pomodoro(&mut self, cfg: &AppConfig) {
+        self.pomo_running = false;
+        self.pomo_phase = PomoPhase::Work;
+        self.pomo_done = 0;
+        self.pomo_sec = PomoPhase::Work.seconds(cfg);
+    }
+
+    pub fn next_pomodoro_phase(&mut self, cfg: &AppConfig) {
+        self.pomo_phase = if self.pomo_phase == PomoPhase::Work {
+            self.pomo_done += 1;
+            if self.pomo_done.is_multiple_of(POMO_ROUNDS) { PomoPhase::LongBreak } else { PomoPhase::Break }
+        } else {
+            PomoPhase::Work
+        };
+        self.pomo_sec = self.pomo_phase.seconds(cfg);
+        for c in &mut self.cats {
+            c.mood = CatMood::Walk;
+            c.mood_timer = 2.0;
+        }
+    }
+
+    #[cfg(test)]
     pub fn tick_one_second(&mut self, cfg: &mut AppConfig, y: i32, mo: u32, d: u32, h: u32, mi: u32, accent: u32) -> bool {
-        let mut alert = false;
-        let hhmm = format!("{h:02}:{mi:02}");
-        let day_key = format!("{y:04}-{mo:02}-{d:02} {hhmm}");
-        let mut triggered = None;
-        for r in &mut cfg.reminders {
-            if r.on && r.time == hhmm && r.fired_key != day_key {
-                r.fired_key = day_key.clone();
-                let rep_lbl = if r.repeat == RepeatMode::Daily { "Hàng ngày" } else { "1 lần" };
-                if r.repeat == RepeatMode::Once {
-                    r.on = false;
-                }
-                triggered = Some((format!("Nhắc việc · {}", r.time), r.text.clone(), rep_lbl));
-                break;
+        self.tick(cfg, (y, mo, d, h, mi), 1, accent).alert
+    }
+
+    /// Advances reminders and timers. `elapsed` is real time in seconds, so late or
+    /// skipped window timers (and sleep) cannot make the clocks drift.
+    pub fn tick(&mut self, cfg: &mut AppConfig, now: (i32, u32, u32, u32, u32), elapsed: u32, accent: u32) -> TickResult {
+        let mut out = TickResult::default();
+        let had_active = self.active_reminder.is_some();
+        let (y, mo, d, h, mi) = now;
+        let now_min = day_number(y, mo, d) * 1440 + (h * 60 + mi) as i64;
+        // Normally this range is a single minute; after sleep it covers everything we slept through.
+        let from = match self.last_minute {
+            Some(last) if last <= now_min && now_min - last <= CATCH_UP_MIN => last,
+            Some(last) if last < now_min => now_min - CATCH_UP_MIN,
+            _ => now_min,
+        };
+        self.last_minute = Some(now_min);
+
+        let mut due: Vec<(i64, String, String, String)> = Vec::new();
+        for r in cfg.reminders.iter_mut().filter(|r| r.on) {
+            let Some(m) = minute_of_day(&r.time) else { continue };
+            let hit = (from.div_euclid(1440)..=now_min.div_euclid(1440)).rev().find_map(|day| {
+                let at = day * 1440 + m;
+                let day_ok = r.repeat == RepeatMode::Once || r.days & (1 << weekday(day)) != 0;
+                (day_ok && at >= from && at <= now_min).then_some(at)
+            });
+            let Some(at) = hit else { continue };
+            let key = at.to_string();
+            if r.fired_key == key {
+                continue;
+            }
+            r.fired_key = key;
+            if r.repeat == RepeatMode::Once {
+                r.on = false;
+            }
+            let kind = if now_min - at >= 2 { "Nhắc lỡ" } else { "Nhắc việc" };
+            due.push((at, format!("{kind} · {}", r.time), r.text.clone(), r.repeat_label()));
+        }
+        if !due.is_empty() {
+            out.changed = true;
+            cfg.reminders.retain(|r| r.on || !r.snoozed);
+            due.sort_by_key(|x| x.0);
+            for (_, title, text, rep) in due {
+                self.trigger_reminder(title, text, rep, cfg.cat_count, accent);
             }
         }
-        if let Some((t, m, rep)) = triggered {
-            self.trigger_reminder(t, m, rep, cfg.cat_count, accent);
-            alert = true;
-        }
+
         if self.cd_running {
-            if self.cd_sec > 0 {
-                self.cd_sec -= 1;
-            }
+            self.cd_sec = self.cd_sec.saturating_sub(elapsed);
             if self.cd_sec == 0 {
                 self.cd_running = false;
                 let total = ((cfg.countdown_hours as u32) * 3600 + (cfg.countdown_mins as u32) * 60).max(60);
                 self.cd_sec = total;
-                self.trigger_reminder(
-                    "Hết giờ đếm ngược",
-                    format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)),
-                    "Đếm ngược",
-                    cfg.cat_count,
-                    accent,
-                );
-                alert = true;
+                self.trigger_reminder("Hết giờ đếm ngược", format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)), "Đếm ngược", cfg.cat_count, accent);
             }
         }
         if self.eye_running {
-            if self.eye_sec > 0 {
-                self.eye_sec -= 1;
-            }
+            self.eye_sec = self.eye_sec.saturating_sub(elapsed);
             if self.eye_sec == 0 {
                 self.eye_sec = 20 * 60;
-                self.trigger_reminder(
-                    "Nghỉ mắt 20-20-20",
-                    "Hãy nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!",
-                    "20 phút",
-                    cfg.cat_count,
-                    accent,
-                );
-                alert = true;
+                self.trigger_reminder("Nghỉ mắt 20-20-20", "Hãy nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!", "20 phút", cfg.cat_count, accent);
             }
         }
-        alert
+        if self.pomo_running {
+            self.pomo_sec = self.pomo_sec.saturating_sub(elapsed);
+            if self.pomo_sec == 0 {
+                self.next_pomodoro_phase(cfg);
+                let mins = self.pomo_phase.seconds(cfg) / 60;
+                let msg = match self.pomo_phase {
+                    PomoPhase::Work => format!("Vào việc nào, {mins} phút tập trung. Mèo ngủ đây~"),
+                    _ => format!("Xong một phiên! Nghỉ {mins} phút, chơi với mèo nhé."),
+                };
+                self.trigger_reminder(self.pomo_phase.label(), msg, "Pomodoro", cfg.cat_count, accent);
+            }
+        }
+        let mut levelled = None;
+        for (i, (cat, gain)) in cfg.cats.iter_mut().zip(self.bond_gain.iter_mut()).enumerate() {
+            if *gain > 0 {
+                let before = bond_level(cat.bond);
+                cat.bond = cat.bond.saturating_add(std::mem::take(gain));
+                out.changed = true;
+                if bond_level(cat.bond) > before {
+                    levelled = Some(i);
+                }
+            }
+        }
+        if let Some(i) = levelled {
+            let x = self.cats[i].x;
+            self.add_popup(x, 20.0, "Thân hơn rồi!", accent);
+        }
+        out.alert = !had_active && self.active_reminder.is_some();
+        out
     }
 
     fn turn_away_losers(&mut self, count: usize, winner_idx: usize, ref_x: f32, ignore_sec: f32) {
@@ -764,7 +928,7 @@ impl Simulation {
                 vy: 12.0 + self.rng.next_f32() * 16.0,
                 rot: 0.0,
                 vrot: 0.0,
-                drift: self.rng.next_f32() * 6.283,
+                drift: self.rng.next_f32() * std::f32::consts::TAU,
                 alpha: 0.55 + self.rng.next_f32() * 0.4,
                 color: 0xffffff,
             },
@@ -786,9 +950,9 @@ impl Simulation {
                     r: 1.8 + self.rng.next_f32() * 1.6,
                     vx: 10.0 + self.rng.next_f32() * 12.0,
                     vy: 9.0 + self.rng.next_f32() * 10.0,
-                    rot: self.rng.next_f32() * 6.283,
+                    rot: self.rng.next_f32() * std::f32::consts::TAU,
                     vrot: (self.rng.next_f32() - 0.5) * 3.0,
-                    drift: self.rng.next_f32() * 6.283,
+                    drift: self.rng.next_f32() * std::f32::consts::TAU,
                     alpha: 0.65 + self.rng.next_f32() * 0.3,
                     color: cols[(self.rng.next_f32() * cols.len() as f32) as usize % cols.len()],
                 }
@@ -802,9 +966,9 @@ impl Simulation {
                     r: 2.2 + self.rng.next_f32() * 1.5,
                     vx: 8.0 + self.rng.next_f32() * 14.0,
                     vy: 10.0 + self.rng.next_f32() * 12.0,
-                    rot: self.rng.next_f32() * 6.283,
+                    rot: self.rng.next_f32() * std::f32::consts::TAU,
                     vrot: (self.rng.next_f32() - 0.5) * 3.5,
-                    drift: self.rng.next_f32() * 6.283,
+                    drift: self.rng.next_f32() * std::f32::consts::TAU,
                     alpha: 0.72 + self.rng.next_f32() * 0.25,
                     color: cols[(self.rng.next_f32() * cols.len() as f32) as usize % cols.len()],
                 }
@@ -818,7 +982,7 @@ impl Simulation {
                 vy: -(3.0 + self.rng.next_f32() * 6.0),
                 rot: 0.0,
                 vrot: 0.0,
-                drift: self.rng.next_f32() * 6.283,
+                drift: self.rng.next_f32() * std::f32::consts::TAU,
                 alpha: 0.25 + self.rng.next_f32() * 0.45,
                 color: 0xfde68a,
             },
@@ -837,6 +1001,7 @@ impl Simulation {
         self.step_toy(dt, accent);
 
         let count = cfg.cat_count.clamp(1, 3);
+        let focusing = self.is_focusing();
         let mut losers_to_turn: Vec<(usize, f32, f32)> = Vec::new();
         let mut pending_bursts: Vec<(f32, f32, ParticleKind, usize, u32)> = Vec::new();
         let mut pending_popups: Vec<(f32, f32, String, u32)> = Vec::new();
@@ -954,7 +1119,7 @@ impl Simulation {
                 } else if cfg.is_static {
                     c.chasing_toy = false;
                     c.mood = CatMood::Sit;
-                } else if self.night && cfg.react_night && c.mood != CatMood::Happy {
+                } else if ((self.night && cfg.react_night) || focusing) && c.mood != CatMood::Happy {
                     c.chasing_toy = false;
                     c.mood = CatMood::Sleep;
                 } else if self.mouse_in && matches!(cfg.mouse_mode, MouseMode::Chase | MouseMode::Avoid) && c.mood != CatMood::Happy {
@@ -1076,6 +1241,7 @@ impl Simulation {
                     }
                 }
                 if let Some((k, tx)) = done_info {
+                    self.bond_gain[i] += 3;
                     let (pkind, pcnt, text, col) = match k {
                         ToyKind::Fish => (ParticleKind::Heart, 4, "mlem~", accent),
                         ToyKind::Gift => { let m = holiday_meta(Holiday::Xmas); (ParticleKind::Spark, 6, m.popup, m.color) }
@@ -1181,7 +1347,7 @@ impl Simulation {
         }
 
         // Random ambient cat quote (~10s duration) when awake and no formal reminder is active.
-        let sleeping_night = self.night && cfg.react_night;
+        let sleeping_night = (self.night && cfg.react_night) || focusing;
         if let Some(ref mut q) = self.ambient_quote {
             q.ttl -= dt;
             if q.ttl <= 0.0 || self.active_reminder.is_some() || sleeping_night {
@@ -1349,6 +1515,7 @@ mod tests {
         assert_eq!(sim.cd_sec, 60);
         assert!(sim.active_reminder.is_some());
 
+        assert_eq!(sim.active_reminder.as_ref().unwrap().rep, "Đếm ngược");
         let before = cfg.reminders.len();
         sim.snooze_active_reminder(&mut cfg, "10:00", 0x0067c0);
         assert_eq!(cfg.reminders.len(), before + 1);
@@ -1382,6 +1549,7 @@ mod tests {
         let mut sim = Simulation::new(&cfg, 99);
         let mut seen = [false; 3];
         for _ in 0..40 {
+            sim.active_reminder = None;
             sim.trigger_reminder("Test", "Msg", "1 lần", cfg.cat_count, 0xf59e0b);
             let idx = sim.active_reminder.as_ref().unwrap().cat_idx;
             assert!(idx < 3);
@@ -1404,5 +1572,158 @@ mod tests {
             sim.update(&cfg, 1200.0, 0.05, 2026, 12, 22, 0xf59e0b);
         }
         assert!(sim.ambient_quote.is_none());
+    }
+}
+
+#[cfg(test)]
+mod reminder_tests {
+    use super::*;
+
+    const DAY: (i32, u32, u32) = (2026, 12, 24); // Thursday
+
+    fn setup(items: &[(&str, &str)]) -> (Simulation, AppConfig) {
+        let mut cfg = AppConfig::default();
+        cfg.reminders = items
+            .iter()
+            .enumerate()
+            .map(|(i, (time, text))| ReminderItem {
+                id: i as u32 + 1,
+                time: time.to_string(),
+                text: text.to_string(),
+                repeat: RepeatMode::Once,
+                on: true,
+                fired_key: String::new(),
+                days: ALL_DAYS,
+                snoozed: false,
+            })
+            .collect();
+        (Simulation::new(&cfg, 1), cfg)
+    }
+
+    fn at(s: &mut Simulation, c: &mut AppConfig, h: u32, mi: u32) -> TickResult {
+        s.tick(c, (DAY.0, DAY.1, DAY.2, h, mi), 1, 0)
+    }
+
+    fn shown(s: &Simulation) -> Option<&str> {
+        s.active_reminder.as_ref().map(|r| r.raw_text.as_str())
+    }
+
+    #[test]
+    fn calendar_helpers() {
+        assert_eq!(day_number(1970, 1, 1), 0);
+        assert_eq!(day_number(2000, 3, 1), 11_017);
+        assert_eq!(weekday(day_number(2026, 12, 24)), 3);
+        assert_eq!(weekday(day_number(2026, 12, 27)), 6);
+    }
+
+    #[test]
+    fn meeting_holds_reminder_silently_until_it_ends() {
+        let (mut s, mut c) = setup(&[("10:00", "A")]);
+        s.set_meeting(true, 1, 0);
+        assert!(!at(&mut s, &mut c, 10, 0).alert);
+        assert_eq!(shown(&s), None);
+        assert!(s.set_meeting(false, 1, 0));
+        assert_eq!(shown(&s), Some("A"));
+        s.set_meeting(true, 1, 0);
+        s.set_meeting(false, 1, 0);
+        assert_eq!(shown(&s), Some("A"), "a visible reminder survives a meeting");
+    }
+
+    #[test]
+    fn same_minute_reminders_are_queued() {
+        let (mut s, mut c) = setup(&[("10:00", "A"), ("10:00", "B")]);
+        assert!(at(&mut s, &mut c, 10, 0).alert);
+        assert!(!at(&mut s, &mut c, 10, 0).alert);
+        assert_eq!(shown(&s), Some("A"));
+        s.dismiss_reminder(1, 0);
+        assert_eq!(shown(&s), Some("B"));
+        s.dismiss_reminder(1, 0);
+        assert_eq!(shown(&s), None);
+    }
+
+    #[test]
+    fn reminder_missed_during_sleep_is_replayed_once() {
+        let (mut s, mut c) = setup(&[("10:00", "A")]);
+        at(&mut s, &mut c, 9, 59);
+        let r = at(&mut s, &mut c, 11, 30);
+        assert!(r.alert && r.changed);
+        assert!(s.active_reminder.as_ref().unwrap().title.starts_with("Nhắc lỡ"));
+        s.dismiss_reminder(1, 0);
+        at(&mut s, &mut c, 11, 30);
+        assert_eq!(shown(&s), None);
+    }
+
+    #[test]
+    fn past_reminders_do_not_fire_at_startup() {
+        let (mut s, mut c) = setup(&[("08:00", "A")]);
+        assert!(!at(&mut s, &mut c, 9, 0).alert);
+        assert!(c.reminders[0].on);
+    }
+
+    #[test]
+    fn sleep_across_midnight() {
+        let (mut s, mut c) = setup(&[("23:59", "A"), ("00:10", "B")]);
+        at(&mut s, &mut c, 23, 58);
+        s.tick(&mut c, (2026, 12, 25, 0, 30), 1, 0);
+        assert_eq!(shown(&s), Some("A"));
+        s.dismiss_reminder(1, 0);
+        assert_eq!(shown(&s), Some("B"));
+    }
+
+    #[test]
+    fn weekday_mask_is_respected() {
+        let (mut s, mut c) = setup(&[("10:00", "A")]);
+        c.reminders[0].repeat = RepeatMode::Daily;
+        c.reminders[0].days = 0x60;
+        assert!(!at(&mut s, &mut c, 10, 0).alert);
+        assert!(s.tick(&mut c, (2026, 12, 26, 10, 0), 1, 0).alert);
+        assert!(c.reminders[0].on);
+    }
+
+    #[test]
+    fn snoozed_copy_disappears_after_firing() {
+        let (mut s, mut c) = setup(&[("10:00", "A")]);
+        at(&mut s, &mut c, 10, 0);
+        s.snooze_active_reminder(&mut c, "10:00", 0);
+        assert_eq!(c.reminders.len(), 2);
+        assert!(at(&mut s, &mut c, 10, 5).alert);
+        assert_eq!(shown(&s), Some("A"));
+        assert_eq!(c.reminders.len(), 1);
+    }
+
+    #[test]
+    fn timers_use_real_elapsed_time() {
+        let (mut s, mut c) = setup(&[]);
+        s.cd_running = true;
+        s.cd_sec = 100;
+        s.tick(&mut c, (2026, 12, 24, 9, 0), 40, 0);
+        assert_eq!(s.cd_sec, 60);
+        s.tick(&mut c, (2026, 12, 24, 9, 5), 300, 0);
+        assert!(!s.cd_running && s.active_reminder.is_some());
+    }
+
+    #[test]
+    fn pomodoro_cycles_and_long_break() {
+        let (mut s, mut c) = setup(&[]);
+        s.pomo_running = true;
+        assert!(s.is_focusing());
+        let mut breaks = Vec::new();
+        for _ in 0..8 {
+            let secs = s.pomo_sec;
+            s.tick(&mut c, (2026, 12, 24, 9, 0), secs, 0);
+            breaks.push(s.pomo_phase);
+        }
+        use PomoPhase::*;
+        assert_eq!(breaks, [Break, Work, Break, Work, Break, Work, LongBreak, Work]);
+        assert_eq!(LongBreak.seconds(&c), 15 * 60);
+    }
+
+    #[test]
+    fn petting_raises_bond() {
+        let (mut s, mut c) = setup(&[]);
+        let x = s.cats[0].x;
+        assert!(s.pet_cat_at(x, 1, 0));
+        assert!(at(&mut s, &mut c, 9, 0).changed);
+        assert_eq!(c.cats[0].bond, 1);
     }
 }

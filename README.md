@@ -11,14 +11,15 @@
   <img src="docs/images/hero-banner.png" alt="Con Mèo Taskbar — Giao diện chính trên Windows 11" width="100%" />
 </p>
 
-## Bảng điều khiển 3 tab (Nền động Aurora & Font Google Sans)
+## Bảng điều khiển
 
 <p align="center">
-  <img src="docs/images/panel-tabs.png" alt="Bảng điều khiển 3 tab: Điều khiển, Chọn mèo (15 loại), Nhắc việc" width="100%" />
+  <img src="docs/images/panel-tabs.png" alt="Bảng điều khiển: Điều khiển, Chọn mèo, Nhắc việc, Tập trung" width="100%" />
 </p>
 
-- **15 loại mèo trong 1 app**, mỗi loại **5 màu lông**, nuôi đồng thời **1–3 bé** với **5 hành động gặp nhau** ngẫu nhiên (~40% xác suất: *chào~, đập tay, cọ má, rượt đuổi, ngủ cùng*).
-- **Giao diện 3 tab** sắc nét với font **Google Sans** + đồng hồ **JetBrains Mono** và **hiệu ứng nền aurora chuyển động mượt** (tự dừng khi đóng panel hoặc bật *Tắt chuyển động*).
+- **25 loại mèo trong 1 app** (có Mèo Xiêm, Mướp Vằn, Vest Đen, Ba Tư, Không Lông, Chân Ngắn, Tai Cụp, Báo Hoa, Thần Tài, Phi Hành), mỗi loại **5 màu lông**, nuôi đồng thời **1–3 bé** với **5 hành động gặp nhau** ngẫu nhiên (~40% xác suất: *chào~, đập tay, cọ má, rượt đuổi, ngủ cùng*).
+- **4 tab**: Điều khiển, Chọn mèo, Nhắc việc, Tập trung. Dùng được bằng bàn phím: `Tab`, `Enter`, `Ctrl + Tab`, mũi tên, `Esc`.
+- **Độ thân thiết**: vuốt ve và cho ăn để lên mức, mở khoá nơ, vòng hoa, vương miện cho từng bé.
 
 ## 4 mùa & 6 ngày lễ Việt Nam (Âm lịch offline 2025–2035)
 
@@ -26,7 +27,7 @@
   <img src="docs/images/seasons-holidays.png" alt="4 mùa và 6 ngày lễ Việt Nam trên thanh Taskbar" width="100%" />
 </p>
 
-- Tự động đổi **hiệu ứng thời tiết** (tuyết rơi, hoa mai/đào, lá thu, bụi nắng), **nền đất ở đáy taskbar**, **trang trí ngôi nhà mèo**, và **phụ kiện đeo khít 15/15 mẫu mèo** theo mùa & lễ hội Việt Nam (*Tết Nguyên Đán, Valentine, Trung Thu, Halloween, Giáng Sinh, Lễ lớn VN*) — tra Âm lịch hoàn toàn offline.
+- Tự động đổi **hiệu ứng thời tiết** (tuyết rơi, hoa mai/đào, lá thu, bụi nắng), **nền đất ở đáy taskbar**, **trang trí ngôi nhà mèo**, và **phụ kiện đeo khít 25/25 mẫu mèo** theo mùa & lễ hội Việt Nam (*Tết Nguyên Đán, Valentine, Trung Thu, Halloween, Giáng Sinh, Lễ lớn VN*) — tra Âm lịch hoàn toàn offline.
 
 ## Tương tác trực quan trên Taskbar & Ngôi nhà mèo
 
@@ -44,11 +45,12 @@
   - Bấm vào mèo nhảy 1 nhịp gọn trong taskbar; chuột giữa thả **cá**, **cuộn len** (tự bật ngược khi chạm vật cản), hoặc **đồ lễ**.
   - Bấm vào app hay thanh taskbar **không bị nháy đè** (overlay gắn owner trực tiếp vào `Shell_TrayWnd`).
 - **Nhắc việc & Tiện ích hệ thống** (100% offline):
-  - **Đồng hồ đếm ngược tùy chỉnh** (`HH:MM:SS`, giờ + phút, nút nhanh `5p / 15p / 30p / 1h`), **Nghỉ mắt 20-20-20**, và **lịch nhắc giờ** (cần gạt bật/tắt, lặp *Hàng ngày / 1 lần*, nút **Đã xong** & **+5 phút**).
+  - **Lịch nhắc giờ**: chọn ngày trong tuần, sửa được, nhập giờ kiểu `9:30` hoặc `14h`. Nhắc trùng giờ thì hiện lần lượt; đang họp hoặc máy ngủ thì hiện lại sau.
+  - **Pomodoro** (mèo ngủ khi bạn tập trung, dậy chơi lúc nghỉ), **đếm ngược**, **nghỉ mắt 20-20-20**.
   - **3 âm báo tổng hợp WAV** thuần Rust: *Chuông nhẹ*, *Tiếng mèo meo~*, *Chuông báo thức*.
   - **Ngủ ban đêm** (`22:00–06:00`) có chữ **`zZ`** bay nhẹ trên đầu mèo; phím tắt toàn cục **`Ctrl + Alt + M`** ẩn nhanh (*Chế độ Họp*, CPU về 0%).
   - **Tự mở cùng Windows** qua `HKCU\...\Run` (**không UAC**).
-  - **Cập nhật online 1 chạm** từ GitHub Releases qua **HTTPS + đối chiếu SHA-256**, thay file nguyên tử có rollback và tự khởi động lại sạch sẽ.
+  - **Cập nhật online 1 chạm** từ GitHub Releases qua **HTTPS + đối chiếu SHA-256**, tự khởi động lại, và quay về bản cũ nếu bản mới không chạy được.
 
 ## Tải & chạy nhanh
 1. Tải `taskbar-cat.exe` tại trang [Releases mới nhất](https://github.com/bangnguyen152/taskbar-cat/releases/latest).
@@ -60,8 +62,8 @@
 Yêu cầu: Rust MSVC toolchain + Visual Studio 2022 Build Tools (Windows 10/11 SDK).
 
 ```powershell
-cargo test
-cargo build --release
+cargo test --locked
+cargo build --release --locked
 ```
 
 File đầu ra: `target\release\taskbar-cat.exe` (đã bật `opt-level = "z"`, `lto = true`, `strip = true`, nhúng sẵn font **Google Sans** & **JetBrains Mono** tiếng Việt).
@@ -69,4 +71,5 @@ File đầu ra: `target\release\taskbar-cat.exe` (đã bật `opt-level = "z"`, 
 ## Quyền riêng tư & bảo mật
 - Không thu thập dữ liệu, không telemetry, không gọi API bên thứ ba.
 - Kết nối mạng duy nhất là **HTTPS GET** tới GitHub Releases khi bạn chủ động bấm nút kiểm tra cập nhật **`↻`**.
-- Mọi bản cập nhật đều bị từ chối nếu không phải HTTPS hoặc mã băm **SHA-256** không khớp `manifest.json`.
+- Mọi bản cập nhật đều bị từ chối nếu không phải HTTPS, không nằm trong đúng repo này, hoặc mã băm **SHA-256** không khớp `manifest.json`.
+- File cấu hình bị hỏng được giữ lại thành `config.hong-*.json` thay vì bị ghi đè.

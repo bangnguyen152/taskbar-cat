@@ -47,13 +47,24 @@ pub fn cache_bust_url(url: &str) -> String {
     }
 }
 
-pub fn parse_semver(v: &str) -> Option<(u32, u32, u32)> {
+/// (major, minor, patch, pre-release). Finished versions sort after their pre-releases.
+pub fn parse_semver(v: &str) -> Option<(u32, u32, u32, u32)> {
     let clean = v.trim().trim_start_matches(['v', 'V']);
-    let mut parts = clean.split(['.', '-', '+']);
+    let clean = clean.split('+').next()?;
+    let (core, pre) = match clean.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (clean, None),
+    };
+    let mut parts = core.split('.');
     let maj = parts.next()?.parse().ok()?;
     let min = parts.next().unwrap_or("0").parse().ok()?;
     let pat = parts.next().unwrap_or("0").parse().ok()?;
-    Some((maj, min, pat))
+    let pre = match pre {
+        // "beta.2" -> 2
+        Some(p) => p.rsplit('.').next().and_then(|n| n.parse().ok()).unwrap_or(0),
+        None => u32::MAX,
+    };
+    Some((maj, min, pat, pre))
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
@@ -61,6 +72,26 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
         (Some(c), Some(n)) => n > c,
         _ => false,
     }
+}
+
+/// The manifest may only point at files from the place it came from:
+/// the same host, and on GitHub also the same owner and repository.
+pub fn same_source(manifest_url: &str, download_url: &str) -> bool {
+    fn origin(url: &str) -> Option<Vec<String>> {
+        let rest = url.trim().strip_prefix("https://")?;
+        let mut parts = rest.split('/');
+        let host = parts.next()?.to_ascii_lowercase();
+        if host.is_empty() || host.contains('@') {
+            return None;
+        }
+        let depth = if host == "github.com" { 2 } else { 0 };
+        let mut out = vec![host];
+        for _ in 0..depth {
+            out.push(parts.next().filter(|p| !p.is_empty() && *p != "..")?.to_ascii_lowercase());
+        }
+        (!url.contains("/../")).then_some(out)
+    }
+    matches!((origin(manifest_url), origin(download_url)), (Some(a), Some(b)) if a == b)
 }
 
 pub fn validate_https_url(url: &str) -> Result<(), String> {
@@ -132,8 +163,38 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const WM_UPDATE_RESTART: u32 = WM_APP + 20;
 
+/// How long a new version must keep running before the old one is thrown away.
+pub const HEALTHY_AFTER_SECS: u32 = 20;
+const WATCH_SECS: u64 = 12;
+
+fn sibling(exe: &Path, suffix: &str) -> std::path::PathBuf {
+    let name = exe.file_name().and_then(|n| n.to_str()).unwrap_or("taskbar-cat.exe");
+    exe.with_file_name(format!("{name}.{suffix}"))
+}
+
+/// Called once this version has proven that it runs.
+pub fn discard_backup() {
+    if let Ok(exe) = std::env::current_exe() {
+        for suffix in ["bak", "old", "bad"] {
+            let _ = fs::remove_file(sibling(&exe, suffix));
+        }
+    }
+}
+
+/// Puts the previous executable back in place. The broken one is kept as `.bad`.
+pub fn restore_backup(exe: &Path) -> std::io::Result<()> {
+    let bak = sibling(exe, "bak");
+    if !bak.exists() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let bad = sibling(exe, "bad");
+    let _ = fs::remove_file(&bad);
+    fs::rename(exe, &bad)?;
+    fs::rename(&bak, exe)
+}
+
 #[cfg(windows)]
-pub fn spawn_detached(exe_path: &Path) -> std::io::Result<std::process::Child> {
+fn spawn_detached(exe_path: &Path) -> std::io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -141,6 +202,30 @@ pub fn spawn_detached(exe_path: &Path) -> std::io::Result<std::process::Child> {
         .arg("--updated")
         .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
         .spawn()
+}
+
+/// Starts the updated executable and stays around for a few seconds (without any window).
+/// If it cannot start or crashes, the previous version is restored and started instead.
+#[cfg(windows)]
+pub fn launch_and_watch(exe: &Path) {
+    let healthy = match spawn_detached(exe) {
+        Err(_) => false,
+        Ok(mut child) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(WATCH_SECS);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    _ => break true,
+                }
+            }
+        }
+    };
+    if !healthy && restore_backup(exe).is_ok() {
+        let _ = spawn_detached(exe);
+    }
 }
 
 #[cfg(windows)]
@@ -174,6 +259,10 @@ pub fn spawn_check_flow(
         };
         if let Err(e) = validate_https_url(&manifest.download_url) {
             set(UpdateState::Error(e));
+            return;
+        }
+        if !same_source(&manifest_url, &manifest.download_url) {
+            set(UpdateState::Error("Bản cập nhật trỏ tới nguồn lạ nên đã bị từ chối.".to_string()));
             return;
         }
         if !is_newer_version(&current_version, &manifest.version) {
@@ -416,6 +505,60 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "v1.1.0"));
         assert!(!is_newer_version("1.2.0", "1.1.9"));
         assert!(!is_newer_version("1.0.0", "1.0.0"));
+    }
+
+    #[test]
+    fn prerelease_ordering() {
+        assert!(is_newer_version("1.0.8", "1.1.0-beta.1"));
+        assert!(is_newer_version("1.1.0-beta.1", "1.1.0-beta.2"));
+        assert!(is_newer_version("1.1.0-beta.2", "1.1.0"));
+        assert!(!is_newer_version("1.1.0", "1.1.0-beta.9"));
+    }
+
+    #[test]
+    fn download_must_come_from_the_same_repo() {
+        let m = "https://github.com/bangnguyen152/taskbar-cat/releases/latest/download/manifest.json";
+        assert!(same_source(m, "https://github.com/bangnguyen152/taskbar-cat/releases/download/v2/taskbar-cat.exe"));
+        for bad in [
+            "https://github.com/evil/taskbar-cat/releases/download/v2/taskbar-cat.exe",
+            "https://github.com.evil.io/bangnguyen152/taskbar-cat/a.exe",
+            "https://github.com@evil.io/bangnguyen152/taskbar-cat/a.exe",
+            "https://github.com/bangnguyen152/taskbar-cat/../../evil/x/a.exe",
+            "http://github.com/bangnguyen152/taskbar-cat/a.exe",
+        ] {
+            assert!(!same_source(m, bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn broken_update_is_rolled_back() {
+        let dir = std::env::temp_dir().join("taskbar_cat_rollback_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("taskbar-cat.exe");
+        fs::write(&exe, b"old").unwrap();
+        atomic_replace_with_rollback(&exe, b"broken").unwrap();
+        restore_backup(&exe).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert_eq!(fs::read(dir.join("taskbar-cat.exe.bad")).unwrap(), b"broken");
+        assert!(restore_backup(&exe).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_that_cannot_start_brings_old_version_back() {
+        let dir = std::env::temp_dir().join("taskbar_cat_watch_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("taskbar-cat.exe");
+        // A harmless system tool stands in for the working old version.
+        let old = fs::read(r"C:\Windows\System32\hostname.exe").unwrap();
+        fs::write(&exe, &old).unwrap();
+        atomic_replace_with_rollback(&exe, b"not a program").unwrap();
+        launch_and_watch(&exe);
+        assert_eq!(fs::read(&exe).unwrap(), old);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

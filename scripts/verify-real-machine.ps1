@@ -56,7 +56,7 @@ Write-Host "1. Meo chay muot trong vung trong taskbar, khong de len icon Start /
 Write-Host "2. Di xuyen app giua muot (mo mo, khong giat, khong nhay 2 con)."
 Write-Host "3. Click meo: nhay 1 nhip trong taskbar (khong cong don, khong bien mat)."
 Write-Host "4. Chuot giua vao meo/overlay: tha ca/len; cuon len cham vat can bat nguoc lai."
-Write-Host "5. Thu cac mua/le trong bang (tuyet roi, nen dat, phu kien khit ca 15 mau meo)."
+Write-Host "5. Thu cac mua/le trong bang (tuyet roi, nen dat, phu kien khit ca 25 mau meo)."
 Write-Host "6. Tab Nhac viec: dem nguoc gio/phut + can gat bat/tat + am bao (Chuong / Meo / Bao thuc)."
 Write-Host "7. Go tieng Viet trong o noi dung nhac (kiem tra EVKey/UniKey)."
 Write-Host "8. Nhan Ctrl+Alt+M: an/hien nhanh che do Hop (CPU ve gan 0%)."

@@ -4,46 +4,37 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum ThemeMode {
+    #[default]
     Auto,
     Light,
     Dark,
 }
 
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Auto
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum MouseMode {
+    #[default]
     Normal,
     Chase,
     Avoid,
     Through,
 }
 
-impl Default for MouseMode {
-    fn default() -> Self {
-        Self::Normal
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SoundType {
+    #[default]
     Chime,
     Meow,
     Bell,
 }
 
-impl Default for SoundType {
-    fn default() -> Self {
-        Self::Chime
-    }
-}
 
 impl SoundType {
     pub fn label(self) -> &'static str {
@@ -65,16 +56,13 @@ impl SoundType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum RepeatMode {
+    #[default]
     Daily,
     Once,
 }
 
-impl Default for RepeatMode {
-    fn default() -> Self {
-        Self::Daily
-    }
-}
 
 pub const MAX_CAT_NAME_CHARS: usize = 16;
 
@@ -94,6 +82,41 @@ pub struct CatSlotConfig {
     pub pal_idx: usize,
     #[serde(default)]
     pub name: String,
+    /// Friendship points earned by petting and feeding.
+    #[serde(default)]
+    pub bond: u32,
+    /// Selected accessory (index into BOND_CHARMS).
+    #[serde(default)]
+    pub charm: u8,
+}
+
+/// Points needed for each friendship level.
+pub const BOND_STEPS: [u32; 5] = [0, 10, 30, 75, 150];
+pub const BOND_NAMES: [&str; 5] = ["Mới quen", "Quen hơi", "Thân", "Rất thân", "Tri kỷ"];
+/// (label, friendship level that unlocks it)
+pub const BOND_CHARMS: [(&str, usize); 4] = [("Không", 0), ("Nơ", 1), ("Vòng hoa", 2), ("Vương miện", 3)];
+
+pub fn bond_level(points: u32) -> usize {
+    BOND_STEPS.iter().rposition(|&s| points >= s).unwrap_or(0)
+}
+
+pub const ALL_DAYS: u8 = 0x7f;
+
+fn all_days() -> u8 {
+    ALL_DAYS
+}
+
+/// Accepts "9:30", "09:30", "9h30", "9h" and returns zero-padded "HH:MM".
+pub fn parse_hhmm(raw: &str) -> Option<String> {
+    let t = raw.trim().to_lowercase().replace('h', ":");
+    let (h, m) = t.split_once(':')?;
+    let m = if m.is_empty() { "0" } else { m };
+    let digits = |s: &str| (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h) || !digits(m) {
+        return None;
+    }
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +128,30 @@ pub struct ReminderItem {
     pub on: bool,
     #[serde(default)]
     pub fired_key: String,
+    /// Weekday mask for repeating reminders, bit 0 = Monday.
+    #[serde(default = "all_days")]
+    pub days: u8,
+    /// Created by "+5 phút"; removed as soon as it fires.
+    #[serde(default)]
+    pub snoozed: bool,
+}
+
+impl ReminderItem {
+    pub fn repeat_label(&self) -> String {
+        const DAYS: [&str; 7] = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"];
+        if self.snoozed {
+            return "Hoãn 5 phút".to_string();
+        }
+        if self.repeat == RepeatMode::Once {
+            return "Một lần".to_string();
+        }
+        match self.days & ALL_DAYS {
+            ALL_DAYS => "Hàng ngày".to_string(),
+            0x1f => "T2 đến T6".to_string(),
+            0x60 => "Cuối tuần".to_string(),
+            d => DAYS.iter().enumerate().filter(|(i, _)| d & (1 << i) != 0).map(|(_, n)| *n).collect::<Vec<_>>().join(", "),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +193,8 @@ pub struct AppConfig {
     pub sound_type: SoundType,
     pub countdown_hours: u8,
     pub countdown_mins: u8,
+    pub pomo_work: u8,
+    pub pomo_break: u8,
     pub reminders: Vec<ReminderItem>,
     pub next_rem_id: u32,
     pub first_run: bool,
@@ -160,9 +209,9 @@ impl Default for AppConfig {
             cat_count: 1,
             selected_slot: 0,
             cats: [
-                CatSlotConfig { style_idx: 1, pal_idx: 0, name: String::new() }, // Fluent
-                CatSlotConfig { style_idx: 2, pal_idx: 0, name: String::new() }, // Chibi
-                CatSlotConfig { style_idx: 0, pal_idx: 0, name: String::new() }, // Pixel
+                CatSlotConfig { style_idx: 1, pal_idx: 0, name: String::new(), bond: 0, charm: 0 }, // Fluent
+                CatSlotConfig { style_idx: 2, pal_idx: 0, name: String::new(), bond: 0, charm: 0 }, // Chibi
+                CatSlotConfig { style_idx: 0, pal_idx: 0, name: String::new(), bond: 0, charm: 0 }, // Pixel
             ],
             speed: 1.15,
             mouse_mode: MouseMode::Normal,
@@ -178,6 +227,8 @@ impl Default for AppConfig {
             sound_type: SoundType::Chime,
             countdown_hours: 0,
             countdown_mins: 15,
+            pomo_work: 25,
+            pomo_break: 5,
             reminders: vec![
                 ReminderItem {
                     id: 1,
@@ -186,6 +237,8 @@ impl Default for AppConfig {
                     repeat: RepeatMode::Daily,
                     on: true,
                     fired_key: String::new(),
+                    days: ALL_DAYS,
+                    snoozed: false,
                 },
                 ReminderItem {
                     id: 2,
@@ -194,6 +247,8 @@ impl Default for AppConfig {
                     repeat: RepeatMode::Daily,
                     on: true,
                     fired_key: String::new(),
+                    days: ALL_DAYS,
+                    snoozed: false,
                 },
                 ReminderItem {
                     id: 3,
@@ -202,6 +257,8 @@ impl Default for AppConfig {
                     repeat: RepeatMode::Once,
                     on: true,
                     fired_key: String::new(),
+                    days: ALL_DAYS,
+                    snoozed: false,
                 },
             ],
             next_rem_id: 4,
@@ -232,10 +289,24 @@ impl AppConfig {
             c.style_idx %= crate::styles::STYLES.len();
             c.pal_idx %= crate::styles::STYLES[c.style_idx].pals.len();
             c.name = sanitize_cat_name(&c.name);
+            let charm = (c.charm as usize).min(BOND_CHARMS.len() - 1);
+            c.charm = if bond_level(c.bond) >= BOND_CHARMS[charm].1 { charm as u8 } else { 0 };
         }
         self.speed = self.speed.clamp(0.5, 2.4);
         self.countdown_hours = self.countdown_hours.min(23);
         self.countdown_mins = self.countdown_mins.min(59);
+        self.pomo_work = self.pomo_work.clamp(5, 90);
+        self.pomo_break = self.pomo_break.clamp(1, 30);
+        for r in &mut self.reminders {
+            match parse_hhmm(&r.time) {
+                Some(t) => r.time = t,
+                None => r.on = false,
+            }
+            r.days &= ALL_DAYS;
+            if r.days == 0 {
+                r.days = ALL_DAYS;
+            }
+        }
         if self.season_mode.is_empty() {
             self.season_mode = "auto".to_string();
         }
@@ -285,11 +356,42 @@ pub fn resolve_config_path() -> (PathBuf, ConfigLocation) {
     resolve_config_path_with(&exe_dir, &appdata)
 }
 
+fn keep_broken_copy(path: &Path) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = fs::copy(path, path.with_file_name(format!("config.hong-{ts}.json")));
+}
+
+/// Keeps every field that still parses and falls back to defaults for the rest.
+fn salvage_config(raw: &str) -> AppConfig {
+    let mut good = AppConfig::default();
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(raw) else {
+        return good;
+    };
+    for (key, value) in fields {
+        let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&good) else { break };
+        all.insert(key, value);
+        if let Ok(next) = serde_json::from_value(serde_json::Value::Object(all)) {
+            good = next;
+        }
+    }
+    good
+}
+
 pub fn load_config_from(path: &Path) -> AppConfig {
     let Ok(raw) = fs::read_to_string(path) else {
         return AppConfig::default();
     };
-    let mut cfg: AppConfig = serde_json::from_str(&raw).unwrap_or_default();
+    let mut cfg: AppConfig = match serde_json::from_str(&raw) {
+        Ok(c) => c,
+        Err(_) => {
+            // Never let the next save destroy the only copy of the user's data.
+            keep_broken_copy(path);
+            salvage_config(&raw)
+        }
+    };
     cfg.sanitize();
     cfg
 }
@@ -302,9 +404,7 @@ pub fn save_config_to(path: &Path, cfg: &AppConfig) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, json.as_bytes())?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
+    // On Windows this replaces the target in one step, so a crash never leaves us without a config.
     fs::rename(&tmp, path)
 }
 
@@ -342,7 +442,50 @@ mod tests {
         let loaded = load_config_from(&p);
         assert_eq!(loaded.cat_count, 1);
         assert_eq!(loaded.countdown_mins, 15);
+        let kept = fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("config.hong-"));
+        assert!(kept, "broken config must be kept for recovery");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_bad_field_keeps_the_rest() {
+        let cfg = salvage_config(r#"{"cat_count":2,"theme_mode":"neon","countdown_mins":42}"#);
+        assert_eq!((cfg.cat_count, cfg.countdown_mins), (2, 42));
+        assert_eq!(cfg.theme_mode, ThemeMode::Auto);
+    }
+
+    #[test]
+    fn save_replaces_existing_file() {
+        let dir = std::env::temp_dir().join("taskbar_cat_cfg_test_save");
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        save_config_to(&p, &cfg).unwrap();
+        cfg.cat_count = 3;
+        save_config_to(&p, &cfg).unwrap();
+        assert_eq!(load_config_from(&p).cat_count, 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn time_input_is_normalised_or_rejected() {
+        assert_eq!(parse_hhmm("9:30").as_deref(), Some("09:30"));
+        assert_eq!(parse_hhmm(" 9h5 ").as_deref(), Some("09:05"));
+        assert_eq!(parse_hhmm("14h").as_deref(), Some("14:00"));
+        for bad in ["99:99", "24:00", "abc", "", "9", "12:345", "+1:20"] {
+            assert_eq!(parse_hhmm(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn bond_levels_and_locked_charm() {
+        assert_eq!([0, 9, 10, 74, 150, 9999].map(bond_level), [0, 0, 1, 2, 4, 4]);
+        let mut cfg = AppConfig::default();
+        cfg.cats[0].charm = 3;
+        cfg.cats[1].charm = 3;
+        cfg.cats[1].bond = 80;
+        cfg.sanitize();
+        assert_eq!((cfg.cats[0].charm, cfg.cats[1].charm), (0, 3));
     }
 
     #[test]

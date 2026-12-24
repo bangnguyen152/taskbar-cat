@@ -341,18 +341,13 @@ pub fn refresh_existing_taskbar_rects(taskbars: &mut [TaskbarInfo]) {
 
 /// Spawns a single background UI Automation worker that scans Windows 11 taskbar button bounds
 /// off the UI thread so startup is instant and frames never stutter.
-pub fn start_uia_gap_worker(primary_hwnd_raw: isize) -> Arc<Mutex<Option<Vec<Gap>>>> {
+pub fn start_uia_gap_worker() -> Arc<Mutex<Option<Vec<Gap>>>> {
     let shared: Arc<Mutex<Option<Vec<Gap>>>> = Arc::new(Mutex::new(None));
     let out = Arc::clone(&shared);
-    if primary_hwnd_raw == 0 {
-        return shared;
-    }
-
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         std::thread::sleep(Duration::from_millis(200));
 
-        let hwnd = HWND(primary_hwnd_raw as *mut core::ffi::c_void);
         let uia_res: windows::core::Result<IUIAutomation> =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
         let Ok(uia) = uia_res else {
@@ -361,6 +356,8 @@ pub fn start_uia_gap_worker(primary_hwnd_raw: isize) -> Arc<Mutex<Option<Vec<Gap
         };
 
         loop {
+            // Looked up every round because Explorer gets a new taskbar window when it restarts.
+            let hwnd = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
             let mut bar_rect = RECT::default();
             if GetWindowRect(hwnd, &mut bar_rect).is_ok() {
                 let dpi = GetDpiForWindow(hwnd).max(96);
@@ -372,7 +369,7 @@ pub fn start_uia_gap_worker(primary_hwnd_raw: isize) -> Arc<Mutex<Option<Vec<Gap
                 if let Ok(root) = uia.ElementFromHandle(hwnd) {
                     let cond_res = uia.CreatePropertyCondition(
                         UIA_ControlTypePropertyId,
-                        &windows::core::VARIANT::from(UIA_ButtonControlTypeId.0 as i32),
+                        &windows::core::VARIANT::from(UIA_ButtonControlTypeId.0),
                     );
                     if let Ok(cond) = cond_res {
                         if let Ok(found) = root.FindAll(TreeScope_Descendants, &cond) {

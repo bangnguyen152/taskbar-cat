@@ -12,10 +12,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-pub const BUBBLE_W: f32 = 304.0;
-pub const BUBBLE_H: f32 = 114.0;
-pub const QUOTE_W: f32 = 276.0;
-pub const QUOTE_H: f32 = 58.0;
+pub const BUBBLE_W: f32 = 320.0;
+pub const BUBBLE_H: f32 = 124.0;
+pub const QUOTE_W: f32 = 300.0;
+pub const QUOTE_H: f32 = 64.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BubbleAction {
@@ -65,11 +65,11 @@ impl ReminderBubble {
         if self.quote_mode {
             return BubbleAction::Done;
         }
-        if ly >= 74.0 && ly <= 102.0 {
-            if lx >= 14.0 && lx <= 148.0 {
+        if (82.0..=112.0).contains(&ly) {
+            if (14.0..=156.0).contains(&lx) {
                 return BubbleAction::Done;
             }
-            if lx >= 156.0 && lx <= 290.0 {
+            if (164.0..=306.0).contains(&lx) {
                 return BubbleAction::Snooze;
             }
         }
@@ -87,7 +87,6 @@ impl ReminderBubble {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn show_quote_and_render(
         &mut self,
         renderer: &D2DRenderer,
@@ -121,7 +120,7 @@ impl ReminderBubble {
 
         if needs_draw {
             let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
-            let bg = if dark { hex_cf(0x1c1e26, 0.94) } else { hex_cf(0xfafbfe, 0.96) };
+            let bg = if dark { hex_cf(0x202124, 1.0) } else { hex_cf(0xffffff, 1.0) };
             let bd = if dark { hex_cf(0xffffff, 0.14) } else { hex_cf(0x0f172a, 0.12) };
             let ink = if dark { hex_cf(0xf1f5f9, 1.0) } else { hex_cf(0x0f172a, 1.0) };
             let acc_cf = hex_cf(accent, 1.0);
@@ -138,9 +137,8 @@ impl ReminderBubble {
                     make_brush(&rt, ink),
                     make_brush(&rt, acc_cf),
                 ) {
-                    rt.FillRoundedRectangle(&rrf(1.0, 1.0, QUOTE_W - 2.0, QUOTE_H - 2.0, 16.0), &bbg);
-                    rt.DrawRoundedRectangle(&rrf(1.0, 1.0, QUOTE_W - 2.0, QUOTE_H - 2.0, 16.0), &bbd, 1.0, None);
-                    rt.FillRoundedRectangle(&rrf(1.0, 10.0, 3.5, QUOTE_H - 20.0, 1.75), &bacc);
+                    rt.FillRoundedRectangle(&rrf(1.0, 1.0, QUOTE_W - 2.0, QUOTE_H - 2.0, 10.0), &bbg);
+                    rt.DrawRoundedRectangle(&rrf(1.0, 1.0, QUOTE_W - 2.0, QUOTE_H - 2.0, 10.0), &bbd, 1.0, None);
 
                     let draw_t = |txt: &str, x: f32, y: f32, w: f32, h: f32, sz: f32, bold: bool, align: TextAlign, b: &_| {
                         if let Ok(fmt) = renderer.text_format(sz, bold, align) {
@@ -148,8 +146,8 @@ impl ReminderBubble {
                             rt.DrawText(&wt, &fmt, &rf(x, y, w, h), b, Default::default(), Default::default());
                         }
                     };
-                    draw_t(speaker, 14.0, 6.0, QUOTE_W - 26.0, 16.0, 10.5, true, TextAlign::Left, &bacc);
-                    draw_t(quote_text, 14.0, 22.0, QUOTE_W - 26.0, 30.0, 12.0, true, TextAlign::Left, &bink);
+                    draw_t(speaker, 14.0, 7.0, QUOTE_W - 26.0, 18.0, 12.0, true, TextAlign::Left, &bacc);
+                    draw_t(quote_text, 14.0, 26.0, QUOTE_W - 26.0, 32.0, 12.5, true, TextAlign::Left, &bink);
                 }
                 if rt.EndDraw(None, None).is_err() {
                     let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp);
@@ -171,7 +169,6 @@ impl ReminderBubble {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn show_and_render(
         &mut self,
         renderer: &D2DRenderer,
@@ -180,6 +177,7 @@ impl ReminderBubble {
         dpi: u32,
         rem: &ActiveReminder,
         cat_name: &str,
+        waiting: usize,
         dark: bool,
         accent: u32,
     ) {
@@ -201,13 +199,14 @@ impl ReminderBubble {
         self.y = y;
 
         let header = format!("{cat_name} · {}", rem.title);
-        let key = (false, header.clone(), rem.rep.clone(), rem.msg.clone(), dark, accent, dpi);
+        let corner = if waiting > 0 { format!("còn {waiting} nữa") } else { rem.rep.clone() };
+        let key = (false, header.clone(), corner.clone(), rem.msg.clone(), dark, accent, dpi);
         let needs_draw = !self.visible || resized || self.last_render_key.as_ref() != Some(&key);
 
         if needs_draw {
             let Ok(rt) = self.surface.dc_rt.cast::<ID2D1RenderTarget>() else { return };
 
-            let bg = if dark { hex_cf(0x1c1e26, 0.94) } else { hex_cf(0xfafbfe, 0.96) };
+            let bg = if dark { hex_cf(0x202124, 1.0) } else { hex_cf(0xffffff, 1.0) };
             let bd = if dark { hex_cf(0xffffff, 0.14) } else { hex_cf(0x0f172a, 0.12) };
             let ink = if dark { hex_cf(0xf1f5f9, 1.0) } else { hex_cf(0x0f172a, 1.0) };
             let muted = if dark { hex_cf(0x9aa8bc, 1.0) } else { hex_cf(0x516075, 1.0) };
@@ -230,8 +229,8 @@ impl ReminderBubble {
                     make_brush(&rt, acc_fg),
                     make_brush(&rt, btn_bg),
                 ) {
-                    rt.FillRoundedRectangle(&rrf(1.0, 1.0, BUBBLE_W - 2.0, BUBBLE_H - 2.0, 18.0), &bbg);
-                    rt.DrawRoundedRectangle(&rrf(1.0, 1.0, BUBBLE_W - 2.0, BUBBLE_H - 2.0, 18.0), &bbd, 1.0, None);
+                    rt.FillRoundedRectangle(&rrf(1.0, 1.0, BUBBLE_W - 2.0, BUBBLE_H - 2.0, 10.0), &bbg);
+                    rt.DrawRoundedRectangle(&rrf(1.0, 1.0, BUBBLE_W - 2.0, BUBBLE_H - 2.0, 10.0), &bbd, 1.0, None);
 
                     let draw_t = |txt: &str, x: f32, y: f32, w: f32, h: f32, sz: f32, bold: bool, align: TextAlign, b: &_| {
                         if let Ok(fmt) = renderer.text_format(sz, bold, align) {
@@ -239,16 +238,16 @@ impl ReminderBubble {
                             rt.DrawText(&wt, &fmt, &rf(x, y, w, h), b, Default::default(), Default::default());
                         }
                     };
-                    draw_t(&header, 14.0, 10.0, 196.0, 20.0, 11.5, true, TextAlign::Left, &bacc);
-                    draw_t(&rem.rep, 212.0, 10.0, 78.0, 20.0, 10.8, false, TextAlign::Right, &bmut);
-                    draw_t(&rem.msg, 14.0, 32.0, BUBBLE_W - 28.0, 34.0, 12.8, true, TextAlign::Left, &bink);
+                    draw_t(&header, 14.0, 9.0, 196.0, 22.0, 12.5, true, TextAlign::Left, &bacc);
+                    draw_t(&corner, 212.0, 9.0, 94.0, 22.0, 12.0, false, TextAlign::Right, &bmut);
+                    draw_t(&rem.msg, 14.0, 34.0, BUBBLE_W - 28.0, 42.0, 14.0, true, TextAlign::Left, &bink);
 
-                    rt.FillRoundedRectangle(&rrf(14.0, 74.0, 134.0, 28.0, 14.0), &bacc);
-                    draw_t("Đã xong", 14.0, 74.0, 134.0, 28.0, 11.8, true, TextAlign::Center, &bafg);
+                    rt.FillRoundedRectangle(&rrf(14.0, 82.0, 142.0, 30.0, 7.0), &bacc);
+                    draw_t("Đã xong", 14.0, 82.0, 142.0, 30.0, 13.0, true, TextAlign::Center, &bafg);
 
-                    rt.FillRoundedRectangle(&rrf(156.0, 74.0, 134.0, 28.0, 14.0), &bbtn);
-                    rt.DrawRoundedRectangle(&rrf(156.0, 74.0, 134.0, 28.0, 14.0), &bbd, 0.8, None);
-                    draw_t("+5 phút", 156.0, 74.0, 134.0, 28.0, 11.8, true, TextAlign::Center, &bink);
+                    rt.FillRoundedRectangle(&rrf(164.0, 82.0, 142.0, 30.0, 7.0), &bbtn);
+                    rt.DrawRoundedRectangle(&rrf(164.0, 82.0, 142.0, 30.0, 7.0), &bbd, 0.8, None);
+                    draw_t("5 phút nữa", 164.0, 82.0, 142.0, 30.0, 13.0, true, TextAlign::Center, &bink);
                 }
                 if rt.EndDraw(None, None).is_err() {
                     let _ = bind_dc(&self.surface.dc_rt, self.surface.hdc_mem, wp, hp);

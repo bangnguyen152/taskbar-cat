@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod breeds;
 mod bubble;
 mod config;
 mod overlay;
@@ -16,14 +17,14 @@ mod updater;
 
 use bubble::{BubbleAction, ReminderBubble};
 use config::{
-    load_config_from, resolve_config_path, save_config_to, AppConfig, ConfigLocation, MouseMode,
-    ReminderItem, RepeatMode, ThemeMode,
+    bond_level, load_config_from, resolve_config_path, save_config_to, AppConfig, ConfigLocation, MouseMode,
+    ReminderItem, ThemeMode, ALL_DAYS, BOND_CHARMS,
 };
 use overlay::TaskbarOverlay;
 use panel::{ControlPanel, PanelAction, PanelState, PanelTab};
 use renderer::D2DRenderer;
 use seasons::{cycle_season_mode, holiday_meta, resolve_season_mode, ToyKind};
-use sim::{fmt_hms, Simulation};
+use sim::{PomoPhase, Simulation};
 use sound::{play_alert, play_ui_sfx, UiSfx};
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -51,18 +52,21 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VIRTUAL_KEY, VK_CONTROL, VK_DOWN, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
     GetFocus, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, MOD_ALT, MOD_CONTROL,
     VK_ESCAPE,
 };
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetCursorPos, MsgWaitForMultipleObjects, PeekMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, CreateWindowExW, TranslateMessage, HTCLIENT, HTTRANSPARENT, MSG, PM_REMOVE,
     QS_ALLINPUT, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_MOUSEWHEEL, WS_EX_TOOLWINDOW, WS_POPUP, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 
+const EM_SETSEL: u32 = 0x00B1;
 const EN_KILLFOCUS: u16 = 0x0200;
 const EN_CHANGE: u16 = 0x0300;
 
@@ -81,6 +85,7 @@ struct AppState {
     uia_gaps: Arc<Mutex<Option<Vec<sim::Gap>>>>,
     panel: ControlPanel,
     bubble: ReminderBubble,
+    host_hwnd: HWND,
     tray: TrayIcon,
     cpu: CpuMonitor,
     upd_state: Arc<Mutex<UpdateState>>,
@@ -92,6 +97,7 @@ struct AppState {
     fullscreen_busy: bool,
     sec_ticks: u32,
     overlay_dirty: bool,
+    last_tick: Instant,
     panel_closed_at: Instant,
     hover_suppress_until: Instant,
     house_hover_timer: f32,
@@ -184,13 +190,28 @@ impl AppState {
     }
 
     fn toggle_meeting(&mut self) {
-        self.sim.meeting_mode = !self.sim.meeting_mode;
-        if self.sim.meeting_mode {
-            self.sim.active_reminder = None;
+        let accent = self.accent();
+        let on = !self.sim.meeting_mode;
+        let shown = self.sim.set_meeting(on, self.cfg.cat_count, accent);
+        if on {
             self.bubble.hide();
+        } else if shown && self.cfg.sound_on {
+            play_alert(self.cfg.sound_type);
         }
         self.sync_overlays_visibility();
         self.render_panel();
+    }
+
+    /// Explorer restarted: its windows took our owned overlays and the tray icon with them.
+    fn rebuild_after_explorer_restart(&mut self) {
+        self.overlays.clear();
+        self.taskbars.clear();
+        if let Ok(mut g) = self.uia_gaps.lock() {
+            *g = None;
+        }
+        self.tray.restore();
+        self.refresh_taskbars_full();
+        self.overlay_dirty = true;
     }
 
     fn sync_overlays_visibility(&mut self) {
@@ -235,6 +256,17 @@ impl AppState {
         }
         if !tbs.is_empty() {
             self.taskbars = tbs;
+            // Drop overlays whose window died or whose taskbar was replaced.
+            let bars = &self.taskbars;
+            let mut i = 0;
+            self.overlays.retain(|ov| {
+                let ok = ov.is_alive() && bars.get(i).is_some_and(|tb| tb.hwnd == ov.owner_hwnd);
+                i += 1;
+                ok
+            });
+            if self.overlays.iter().zip(&self.taskbars).any(|(ov, tb)| ov.owner_hwnd != tb.hwnd) {
+                self.overlays.clear();
+            }
             while self.overlays.len() < self.taskbars.len() {
                 let tb = &self.taskbars[self.overlays.len()];
                 if let Ok(ov) = TaskbarOverlay::new(&self.renderer, tb.bar_rect, tb.dpi, tb.hwnd) {
@@ -273,7 +305,7 @@ impl AppState {
             PanelAction::None => {}
             PanelAction::OpenCatsTab => {
                 self.panel.view_state = PanelState::Normal;
-                self.panel.tab = PanelTab::Cats;
+                self.panel.select_tab(PanelTab::Cats, self.cfg.cats[self.cfg.selected_slot].style_idx);
                 self.sync_cat_name_field();
             }
             PanelAction::ToggleTheme => {
@@ -306,7 +338,7 @@ impl AppState {
                     _ => None,
                 });
                 if let Some(m) = manifest {
-                    let notify_hwnd_raw = self.overlays.first().map(|o| o.hwnd.0 as isize).unwrap_or(0);
+                    let notify_hwnd_raw = self.host_hwnd.0 as isize;
                     updater::spawn_download_flow(m, Arc::clone(&self.upd_state), notify_hwnd_raw);
                 }
             }
@@ -323,7 +355,7 @@ impl AppState {
                         self.save();
                     }
                 }
-                self.panel.tab = tb;
+                self.panel.select_tab(tb, self.cfg.cats[self.cfg.selected_slot].style_idx);
                 if tb == PanelTab::Cats {
                     self.sync_cat_name_field();
                 }
@@ -378,10 +410,13 @@ impl AppState {
             }
             PanelAction::SetSpeed(sp) => {
                 self.cfg.speed = sp.clamp(0.5, 2.4);
-                self.save();
+                // While dragging, WM_LBUTTONUP saves once at the end.
+                if !self.panel.drag_speed {
+                    self.save();
+                }
             }
             PanelAction::ResetSpeed => {
-                self.cfg.speed = 1.2;
+                self.cfg.speed = AppConfig::default().speed;
                 self.save();
             }
             PanelAction::SetMouseMode(mm) => {
@@ -459,16 +494,7 @@ impl AppState {
                 self.sim.cd_running = false;
                 self.sim.cd_sec = (self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60;
             }
-            PanelAction::CdTest => {
-                let total = ((self.cfg.countdown_hours as u32) * 3600 + (self.cfg.countdown_mins as u32) * 60).max(60);
-                self.sim.trigger_reminder("Đếm ngược (Thử)", format!("Đã hết {}! Nghỉ tay một chút nhé.", fmt_hms(total)), "Đếm ngược", self.cfg.cat_count, accent);
-                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
-            }
             PanelAction::EyeToggle => self.sim.eye_running = !self.sim.eye_running,
-            PanelAction::EyeTest => {
-                self.sim.trigger_reminder("Nghỉ mắt 20-20-20", "Nhìn xa khoảng 6m trong 20 giây để dịu mắt nhé!", "20 phút", self.cfg.cat_count, accent);
-                if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
-            }
             PanelAction::ToggleSound => { self.cfg.sound_on = !self.cfg.sound_on; self.save(); }
             PanelAction::CycleSound => {
                 self.cfg.sound_type = self.cfg.sound_type.next();
@@ -484,31 +510,82 @@ impl AppState {
             }
             PanelAction::DeleteReminder(id) => {
                 self.cfg.reminders.retain(|r| r.id != id);
+                if self.panel.editing_rem == Some(id) {
+                    self.panel.end_edit();
+                }
                 self.save();
             }
-            PanelAction::ToggleNewRepeat => {
-                self.panel.new_rem_repeat = match self.panel.new_rem_repeat {
-                    RepeatMode::Daily => RepeatMode::Once,
-                    RepeatMode::Once => RepeatMode::Daily,
-                };
+            PanelAction::SetNewRepeat(mode) => self.panel.new_rem_repeat = mode,
+            PanelAction::ToggleNewDay(i) => self.panel.new_rem_days ^= 1 << i,
+            PanelAction::EditReminder(id) => {
+                if let Some(r) = self.cfg.reminders.iter().find(|r| r.id == id) {
+                    self.panel.begin_edit(r);
+                }
             }
-            PanelAction::AddReminder => {
-                let (time, text) = self.panel.read_reminder_inputs();
-                let id = self.cfg.next_rem_id;
-                self.cfg.next_rem_id += 1;
-                self.cfg.reminders.push(ReminderItem {
-                    id,
-                    time,
-                    text,
-                    repeat: self.panel.new_rem_repeat,
-                    on: true,
-                    fired_key: String::new(),
-                });
-                self.cfg.reminders.sort_by(|a, b| a.time.cmp(&b.time));
-                self.panel.clear_reminder_text();
-                self.save();
+            PanelAction::CancelEdit => self.panel.end_edit(),
+            PanelAction::AddReminder => match self.panel.read_reminder_inputs() {
+                Err(msg) => self.panel.rem_error = Some(msg),
+                Ok((time, text)) => {
+                    let repeat = self.panel.new_rem_repeat;
+                    let days = if self.panel.new_rem_days == 0 { ALL_DAYS } else { self.panel.new_rem_days };
+                    let editing = self.panel.editing_rem;
+                    if let Some(r) = self.cfg.reminders.iter_mut().find(|r| Some(r.id) == editing) {
+                        r.time = time;
+                        r.text = text;
+                        r.repeat = repeat;
+                        r.days = days;
+                        r.on = true;
+                        r.snoozed = false;
+                        r.fired_key.clear();
+                    } else {
+                        let id = self.cfg.next_rem_id;
+                        self.cfg.next_rem_id += 1;
+                        self.cfg.reminders.push(ReminderItem {
+                            id,
+                            time,
+                            text,
+                            repeat,
+                            on: true,
+                            fired_key: String::new(),
+                            days,
+                            snoozed: false,
+                        });
+                    }
+                    self.cfg.reminders.sort_by(|a, b| a.time.cmp(&b.time));
+                    self.panel.end_edit();
+                    self.save();
+                }
+            },
+            PanelAction::SelectCharm(i) => {
+                let s = self.cfg.selected_slot;
+                let unlocked = BOND_CHARMS.get(i as usize).is_some_and(|c| bond_level(self.cfg.cats[s].bond) >= c.1);
+                if unlocked {
+                    self.cfg.cats[s].charm = i;
+                    self.sim.sync_cats_from_config(&self.cfg);
+                    self.sim.cats[s].trigger_jump(9.0);
+                    self.save();
+                }
             }
+            PanelAction::PomoToggle => self.sim.pomo_running = !self.sim.pomo_running,
+            PanelAction::PomoSkip => self.sim.next_pomodoro_phase(&self.cfg),
+            PanelAction::PomoReset => self.sim.reset_pomodoro(&self.cfg),
+            PanelAction::PomoWorkDelta(delta) => {
+                let old = self.cfg.pomo_work;
+                self.cfg.pomo_work = (old as i32 + delta).clamp(5, 90) as u8;
+                self.apply_pomo_length(PomoPhase::Work, old as u32 * 60);
+            }
+            PanelAction::PomoBreakDelta(delta) => {
+                let old = self.cfg.pomo_break;
+                self.cfg.pomo_break = (old as i32 + delta).clamp(1, 30) as u8;
+                let factor = if self.sim.pomo_phase == PomoPhase::LongBreak { 180 } else { 60 };
+                self.apply_pomo_length(self.sim.pomo_phase, old as u32 * factor);
+            }
+            // Keyboard focus itself is moved by the caller, outside the app borrow.
+            PanelAction::FocusEdit(_) => {}
             PanelAction::DemoReminder => {
+                if self.sim.meeting_mode {
+                    self.toggle_meeting();
+                }
                 let msg = self.cfg.reminders.iter().find(|r| r.on).map(|r| r.text.clone()).unwrap_or_else(|| "Uống 1 ly nước & giãn cơ!".to_string());
                 self.sim.trigger_reminder(format!("Nhắc việc · {h:02}:{mi:02}"), msg, "Thử ngay", self.cfg.cat_count, accent);
                 if self.cfg.sound_on { play_alert(self.cfg.sound_type); }
@@ -536,6 +613,14 @@ impl AppState {
         self.render_panel();
     }
 
+    /// A phase that has not started yet follows the new length; a running one is left alone.
+    fn apply_pomo_length(&mut self, phase: PomoPhase, old_secs: u32) {
+        if self.sim.pomo_phase == phase && self.sim.pomo_sec == old_secs {
+            self.sim.pomo_sec = phase.seconds(&self.cfg);
+        }
+        self.save();
+    }
+
     fn start_update_check(&mut self) {
         let url = self.cfg.update_manifest_url.trim().to_string();
         if url.is_empty() {
@@ -553,14 +638,24 @@ impl AppState {
         self.fullscreen_busy = is_fullscreen_or_busy();
         let (y, mo, d, h, mi, _) = local_datetime();
         self.last_date = (y, mo, d);
-        self.sim.night = h >= 22 || h < 6;
+        self.sim.night = !(6..22).contains(&h);
         self.sim.cpu_high = self.cpu.sample_percent() >= 82.0;
 
         let accent = self.accent();
-        if self.sim.tick_one_second(&mut self.cfg, y, mo, d, h, mi, accent) && self.cfg.sound_on {
+        // Measured time instead of counting ticks: window timers are late or skipped under load and in sleep.
+        let elapsed = Instant::now().saturating_duration_since(self.last_tick).as_secs_f64().round() as u32;
+        self.last_tick += Duration::from_secs(elapsed as u64);
+        let tick = self.sim.tick(&mut self.cfg, (y, mo, d, h, mi), elapsed, accent);
+        if tick.changed {
+            self.save();
+        }
+        if tick.alert && self.cfg.sound_on {
             play_alert(self.cfg.sound_type);
         }
-        if self.sec_ticks % 5 == 0 {
+        if self.sec_ticks == updater::HEALTHY_AFTER_SECS {
+            updater::discard_backup();
+        }
+        if self.sec_ticks.is_multiple_of(5) {
             self.refresh_taskbars_full();
         } else {
             self.refresh_taskbars_fast();
@@ -641,6 +736,7 @@ impl AppState {
         let focused = unsafe { GetFocus() };
         let editing_or_busy = self.panel.drag_speed
             || self.panel.view_state == PanelState::Updating
+            || self.panel.kb_focus.is_some()
             || focused == self.panel.edit_time
             || focused == self.panel.edit_text
             || focused == self.panel.edit_cat_name;
@@ -674,7 +770,7 @@ impl AppState {
         }
 
         self.update_panel_hover(dt);
-        if self.panel.visible && self.panel.step_animation(dt, !self.cfg.is_static) {
+        if self.panel.visible && self.panel.step_animation(dt) {
             self.render_panel();
         }
 
@@ -705,7 +801,7 @@ impl AppState {
                 if let Some(rem) = self.sim.active_reminder.clone() {
                     let ci = rem.cat_idx.min(max_slot);
                     let cname = self.cfg.cat_name(ci);
-                    self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &rem, &cname, dark, accent);
+                    self.bubble.show_and_render(&self.renderer, tb.bar_rect, self.sim.cats[ci].x, tb.dpi, &rem, &cname, self.sim.queued.len(), dark, accent);
                 } else if let Some(q) = self.sim.ambient_quote.clone() {
                     let ci = q.cat_idx.min(max_slot);
                     let st_name = STYLES[self.sim.cats[ci].style_idx % STYLES.len()].name;
@@ -723,8 +819,132 @@ impl AppState {
     }
 }
 
+/// Runs a panel action with its click sound. Returns the edit box that should get focus, if any.
+fn activate_panel_action(app: &mut AppState, act: PanelAction) -> Option<HWND> {
+    let toggle = |now: bool| Some(if now { UiSfx::ToggleOff } else { UiSfx::ToggleOn });
+    let c = &app.cfg;
+    let sfx = match &act {
+        PanelAction::None | PanelAction::FocusEdit(_) => None,
+        PanelAction::DropFish | PanelAction::DropYarn | PanelAction::DropHoliday => Some(UiSfx::Toy),
+        PanelAction::DemoReminder | PanelAction::TestSound | PanelAction::CycleSound => None,
+        PanelAction::ToggleCrossApps => toggle(c.cross_apps),
+        PanelAction::ToggleEco => toggle(c.eco_30fps),
+        PanelAction::ToggleStatic => toggle(c.is_static),
+        PanelAction::ToggleCpu => toggle(c.react_cpu),
+        PanelAction::ToggleNight => toggle(c.react_night),
+        PanelAction::ToggleAutostart => toggle(c.autostart),
+        PanelAction::ToggleSeasonFx => toggle(c.season_fx),
+        PanelAction::ToggleSound => toggle(c.sound_on),
+        PanelAction::ToggleMeeting => toggle(app.sim.meeting_mode),
+        PanelAction::ToggleReminder(id) => toggle(c.reminders.iter().any(|r| r.id == *id && r.on)),
+        _ => Some(UiSfx::Click),
+    };
+    let edit = match act {
+        PanelAction::FocusEdit(i) => Some(app.panel.edit_by_index(i)),
+        _ => None,
+    };
+    app.handle_panel_action(act);
+    if let (Some(s), true) = (sfx, app.cfg.sound_on) {
+        play_ui_sfx(s);
+    }
+    edit
+}
+
+/// Keyboard control of the panel. Returns true when the key was used up.
+unsafe fn handle_panel_key(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+    let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+    let down = |k: VIRTUAL_KEY| GetKeyState(k.0 as i32) < 0;
+    let (shift, ctrl) = (down(VK_SHIFT), down(VK_CONTROL));
+    let mut focus = None;
+    let used = APP.with(|cell| {
+        let Ok(mut b) = cell.try_borrow_mut() else { return false };
+        let Some(app) = b.as_mut() else { return false };
+        if !app.panel.is_open_or_opening() || !app.panel.owns(msg.hwnd) {
+            return false;
+        }
+        let in_edit = msg.hwnd != app.panel.hwnd;
+        let mut act = PanelAction::None;
+        match key {
+            VK_ESCAPE => {
+                app.close_panel_smooth(500);
+                return true;
+            }
+            VK_TAB if ctrl => {
+                const TABS: [PanelTab; 4] = [PanelTab::Ctrl, PanelTab::Cats, PanelTab::Rem, PanelTab::Focus];
+                let i = TABS.iter().position(|t| *t == app.panel.tab).unwrap_or(0);
+                act = PanelAction::SelectTab(TABS[(i + if shift { 3 } else { 1 }) % 4]);
+                focus = Some(app.panel.hwnd);
+            }
+            VK_TAB => {
+                app.panel.move_focus(shift);
+                focus = Some(match app.panel.focused_action() {
+                    PanelAction::FocusEdit(i) => app.panel.edit_by_index(i),
+                    _ => app.panel.hwnd,
+                });
+            }
+            VK_RETURN if in_edit => {
+                act = if msg.hwnd == app.panel.edit_cat_name { PanelAction::SaveCatName } else { PanelAction::AddReminder };
+            }
+            VK_RETURN | VK_SPACE if !in_edit => act = app.panel.focused_action(),
+            VK_LEFT | VK_RIGHT if !in_edit => {
+                if let PanelAction::SetSpeed(v) = app.panel.focused_action() {
+                    act = PanelAction::SetSpeed(v + if key == VK_LEFT { -0.1 } else { 0.1 });
+                }
+            }
+            VK_UP if !in_edit => app.panel.scroll_by(-52.0),
+            VK_DOWN if !in_edit => app.panel.scroll_by(52.0),
+            VK_PRIOR if !in_edit => app.panel.scroll_by(-240.0),
+            VK_NEXT if !in_edit => app.panel.scroll_by(240.0),
+            _ => return false,
+        }
+        if matches!(act, PanelAction::None) {
+            app.render_panel();
+        } else if let Some(edit) = activate_panel_action(app, act) {
+            focus = Some(edit);
+        }
+        true
+    });
+    // Outside the borrow: focus changes call back into panel_wndproc.
+    if let Some(h) = focus {
+        let _ = SetFocus(h);
+        SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(-1));
+    }
+    used
+}
+
+fn taskbar_created_msg() -> u32 {
+    static MSG_ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MSG_ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
 unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == taskbar_created_msg() && msg != 0 {
+        APP.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                // Every top-level window gets this broadcast; only the host window reacts.
+                if let Some(app) = b.as_mut().filter(|a| a.host_hwnd == hwnd) {
+                    app.rebuild_after_explorer_restart();
+                }
+            }
+        });
+        return LRESULT(0);
+    }
     match msg {
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                APP.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(app) = b.as_ref() {
+                            app.save();
+                        }
+                    }
+                });
+            }
+            LRESULT(0)
+        }
         WM_NCHITTEST => {
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
@@ -982,7 +1202,6 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                                 MENU_QUIT => {
                                     app.save();
                                     app.quit = true;
-                                    PostQuitMessage(0);
                                 }
                                 _ => {}
                             }
@@ -1002,11 +1221,6 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     }
                 }
             });
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1035,18 +1249,16 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             LRESULT(0)
         }
-        WM_KEYDOWN => {
-            if wparam.0 == VK_ESCAPE.0 as usize {
-                APP.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut() {
-                        if let Some(app) = b.as_mut() {
-                            if app.panel.is_open_or_opening() {
-                                app.close_panel_smooth(500);
-                            }
-                        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+            APP.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.panel.scroll_by(-delta * 56.0);
+                        app.render_panel();
                     }
-                });
-            }
+                }
+            });
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -1091,9 +1303,12 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xffff) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as f32;
+            let mut focus = HWND::default();
             APP.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
+                        app.panel.kb_focus = None;
+                        focus = app.panel.hwnd;
                         let lx = x / app.panel.scale;
                         let ly = y / app.panel.scale;
                         let (act, rect) = app.panel.hit_test_with_rect(lx, ly);
@@ -1105,35 +1320,16 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                             let sp = app.panel.speed_from_x(lx);
                             app.handle_panel_action(PanelAction::SetSpeed(sp));
                         } else if !matches!(act, PanelAction::None) {
-                            let sfx = match &act {
-                                PanelAction::DropFish | PanelAction::DropYarn | PanelAction::DropHoliday => Some(UiSfx::Toy),
-                                PanelAction::CdTest | PanelAction::EyeTest | PanelAction::DemoReminder | PanelAction::TestSound | PanelAction::CycleSound => None,
-                                PanelAction::ToggleCrossApps => Some(if !app.cfg.cross_apps { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleEco => Some(if !app.cfg.eco_30fps { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleStatic => Some(if !app.cfg.is_static { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleCpu => Some(if !app.cfg.react_cpu { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleNight => Some(if !app.cfg.react_night { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleAutostart => Some(if !app.cfg.autostart { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleSeasonFx => Some(if !app.cfg.season_fx { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleSound => Some(if !app.cfg.sound_on { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleMeeting => Some(if !app.sim.meeting_mode { UiSfx::ToggleOn } else { UiSfx::ToggleOff }),
-                                PanelAction::ToggleReminder(id) => {
-                                    let next_on = app.cfg.reminders.iter().find(|r| r.id == *id).map(|r| !r.on).unwrap_or(true);
-                                    Some(if next_on { UiSfx::ToggleOn } else { UiSfx::ToggleOff })
-                                }
-                                _ => Some(UiSfx::Click),
-                            };
-                            let allow_sfx = app.cfg.sound_on || matches!(act, PanelAction::ToggleSound);
-                            app.handle_panel_action(act);
-                            if allow_sfx && app.cfg.sound_on {
-                                if let Some(s) = sfx {
-                                    play_ui_sfx(s);
-                                }
+                            if let Some(edit) = activate_panel_action(app, act) {
+                                focus = edit;
                             }
                         }
                     }
                 }
             });
+            if !focus.0.is_null() {
+                let _ = SetFocus(focus);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1154,7 +1350,9 @@ unsafe extern "system" fn panel_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             APP.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
-                        app.panel.drag_speed = false;
+                        if std::mem::take(&mut app.panel.drag_speed) {
+                            app.save();
+                        }
                     }
                 }
             });
@@ -1188,7 +1386,8 @@ unsafe extern "system" fn bubble_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         let act = app.bubble.hit_test(x / app.bubble.scale, y / app.bubble.scale);
                         match act {
                             BubbleAction::Done => {
-                                app.sim.active_reminder = None;
+                                let accent = app.accent();
+                                app.sim.dismiss_reminder(app.cfg.cat_count, accent);
                                 app.sim.ambient_quote = None;
                                 app.bubble.hide();
                                 if app.cfg.sound_on {
@@ -1221,6 +1420,7 @@ fn register_classes() {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         for (name, proc_fn) in [
             (w!("TaskbarCatOverlay"), Some(overlay_wndproc as _)),
+            (w!("TaskbarCatHost"), Some(overlay_wndproc as _)),
             (w!("TaskbarCatPanel"), Some(panel_wndproc as _)),
             (w!("TaskbarCatBubble"), Some(bubble_wndproc as _)),
         ] {
@@ -1259,21 +1459,14 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         h
     };
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(dir) = cur_exe.parent() {
-            let _ = std::fs::remove_file(dir.join("taskbar-cat.exe.bak"));
-            let _ = std::fs::remove_file(dir.join("taskbar-cat.exe.old"));
-        }
-    }
-
     register_classes();
 
     let (cfg_path, cfg_loc) = resolve_config_path();
     let mut cfg = load_config_from(&cfg_path);
     cfg.autostart = autostart::is_autostart_enabled();
     let Ok(renderer) = D2DRenderer::new() else {
-        unsafe { CoUninitialize() };
-        return;
+        // Non-zero exit tells the updater watchdog to bring the previous version back.
+        std::process::exit(1);
     };
 
     let taskbars = discover_taskbars_fast();
@@ -1287,7 +1480,7 @@ fn main() {
         is_hidden_now: false,
         gaps: vec![sim::Gap { x1: 160.0, x2: 760.0 }],
     });
-    let uia_gaps = start_uia_gap_worker(first_tb.hwnd.0 as isize);
+    let uia_gaps = start_uia_gap_worker();
 
     let mut overlays = Vec::new();
     for tb in &taskbars {
@@ -1301,24 +1494,45 @@ fn main() {
         }
     }
 
-    let host_hwnd = overlays.first().map(|o| o.hwnd).unwrap_or_default();
+    // Hidden top-level window that owns the timer, hotkey and tray icon. Overlays are owned by the
+    // taskbar and die with Explorer, so they must not carry anything the app needs to survive.
+    let host_hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("TaskbarCatHost"),
+            w!("Con Mèo Taskbar"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            GetModuleHandleW(None).unwrap_or_default(),
+            None,
+        )
+    };
+    let Ok(host_hwnd) = host_hwnd else {
+        std::process::exit(1);
+    };
     let Ok(mut panel) = ControlPanel::new(&renderer, first_tb.dpi) else {
-        unsafe { CoUninitialize() };
-        return;
+        // Non-zero exit tells the updater watchdog to bring the previous version back.
+        std::process::exit(1);
     };
     if cfg.first_run {
         panel.view_state = PanelState::Empty;
     }
     let Ok(bubble) = ReminderBubble::new(&renderer, first_tb.dpi) else {
-        unsafe { CoUninitialize() };
-        return;
+        // Non-zero exit tells the updater watchdog to bring the previous version back.
+        std::process::exit(1);
     };
     let tray = TrayIcon::new(host_hwnd);
 
     let (y, mo, d, h, _, _) = local_datetime();
     let mut sim = Simulation::new(&cfg, (y as u64) * 10000 + (mo as u64) * 100 + d as u64 + 1337);
-    sim.night = h >= 22 || h < 6;
+    sim.night = !(6..22).contains(&h);
     sim.set_gaps(first_tb.gaps.clone());
+    sim.sync_cats_from_config(&cfg);
 
     unsafe {
         let _ = RegisterHotKey(host_hwnd, HOTKEY_MEETING, MOD_CONTROL | MOD_ALT, b'M' as u32);
@@ -1336,6 +1550,7 @@ fn main() {
         uia_gaps,
         panel,
         bubble,
+        host_hwnd,
         tray,
         cpu: CpuMonitor::new(),
         upd_state: Arc::new(Mutex::new(UpdateState::Idle)),
@@ -1347,6 +1562,7 @@ fn main() {
         fullscreen_busy: is_fullscreen_or_busy(),
         sec_ticks: 0,
         overlay_dirty: true,
+        last_tick: Instant::now(),
         panel_closed_at: Instant::now() - Duration::from_secs(10),
         hover_suppress_until: Instant::now() - Duration::from_secs(10),
         house_hover_timer: 0.0,
@@ -1390,9 +1606,12 @@ fn main() {
         unsafe {
             let mut processed = 0u32;
             while processed < 64 && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                let _ = DispatchMessageW(&msg);
                 processed += 1;
+                if handle_panel_key(&msg) {
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
             let mut pt = windows::Win32::Foundation::POINT::default();
             if GetCursorPos(&mut pt).is_ok() {
@@ -1403,7 +1622,7 @@ fn main() {
                             if let Some(ov) = app.overlays.first() {
                                 let lx = (pt.x - ov.x) as f32 / ov.scale;
                                 let ly = (pt.y - ov.y) as f32 / ov.scale;
-                                app.sim.mouse_in = ly >= 0.0 && ly <= sim::CANVAS_H && lx >= 0.0 && lx <= (ov.width_px as f32 / ov.scale);
+                                app.sim.mouse_in = (0.0..=sim::CANVAS_H).contains(&ly) && lx >= 0.0 && lx <= (ov.width_px as f32 / ov.scale);
                                 app.sim.mouse_x = lx;
                                 app.sim.mouse_y = ly;
                             }
@@ -1459,6 +1678,6 @@ fn main() {
         CoUninitialize();
     }
     if let Some(exe) = relaunch_exe {
-        let _ = updater::spawn_detached(&exe);
+        updater::launch_and_watch(&exe);
     }
 }

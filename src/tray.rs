@@ -28,20 +28,26 @@ pub struct TrayIcon {
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let hicon = create_cat_icon();
+        let mut tray = Self { hwnd, hicon, added: false };
+        tray.restore();
+        tray
+    }
+
+    /// Adds the icon; also used after Explorer restarts and forgets it.
+    pub fn restore(&mut self) {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
+            hWnd: self.hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: WM_TRAYICON,
-            hIcon: hicon,
+            hIcon: self.hicon,
             ..Default::default()
         };
         let tip: Vec<u16> = "Con Mèo Taskbar (Ctrl+Alt+M để ẩn nhanh)".encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
-        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
-        Self { hwnd, hicon, added }
+        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
     pub fn show_context_menu(&self, meeting_on: bool) -> u32 {
@@ -103,8 +109,8 @@ fn create_cat_icon() -> HICON {
             let fx = x as f32 - 15.5;
             let fy = y as f32 - 17.5;
             let head = (fx * fx) / (11.5 * 11.5) + (fy * fy) / (10.0 * 10.0) <= 1.0;
-            let left_ear = y >= 4 && y <= 14 && x >= 5 && x <= 13 && (y - 4) >= (10 - x).abs();
-            let right_ear = y >= 4 && y <= 14 && x >= 18 && x <= 26 && (y - 4) >= (x - 21).abs();
+            let left_ear = (4..=14).contains(&y) && (5..=13).contains(&x) && (y - 4) >= (10 - x).abs();
+            let right_ear = (4..=14).contains(&y) && (18..=26).contains(&x) && (y - 4) >= (x - 21).abs();
             if head || left_ear || right_ear {
                 // Warm orange Fluent cat
                 pixels[(y * S + x) as usize] = 0xFF_EE_92_40;

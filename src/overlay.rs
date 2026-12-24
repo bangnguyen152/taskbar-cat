@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
+    CreateWindowExW, DestroyWindow, GetWindow, IsWindow, SetWindowPos, ShowWindow, UpdateLayeredWindow,
     GW_HWNDPREV, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     SW_SHOWNA, ULW_ALPHA, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP, WS_VISIBLE,
@@ -204,6 +204,10 @@ impl TaskbarOverlay {
         })
     }
 
+    pub fn is_alive(&self) -> bool {
+        unsafe { IsWindow(self.hwnd).as_bool() }
+    }
+
     pub fn is_buried_under_owner(&self) -> bool {
         if !self.visible || self.owner_hwnd.0.is_null() {
             return false;
@@ -280,7 +284,6 @@ impl TaskbarOverlay {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
         renderer: &D2DRenderer,
@@ -384,11 +387,11 @@ impl TaskbarOverlay {
                     c.jump_y,
                     look_x,
                     dark,
-                    hide_hat,
+                    hide_hat || c.charm > 0,
                 );
-                if season_fx {
-                    draw_seasonal_accessory(&rt, renderer, c, season, holiday, c.t);
-                    if season == Season::Summer && c.mood == CatMood::Run && (c.t * 6.0).sin() > 0.25 {
+                draw_seasonal_accessory(&rt, renderer, c, season_fx, season, holiday, c.t);
+                if season_fx
+                    && season == Season::Summer && c.mood == CatMood::Run && (c.t * 6.0).sin() > 0.25 {
                         let rig = get_cat_rig(STYLES[c.style_idx].id);
                         let sx = c.x + c.dir * (rig.hx - rig.hw * 0.52);
                         let sy = FOOT_Y - c.jump_y + rig.hy + 2.0 + ((c.t * 14.0) % 6.0);
@@ -396,7 +399,6 @@ impl TaskbarOverlay {
                             rt.FillEllipse(&el(sx, sy, 2.0, 2.8), &sb);
                         }
                     }
-                }
                 if layer_ok.is_some() {
                     rt.PopLayer();
                 }

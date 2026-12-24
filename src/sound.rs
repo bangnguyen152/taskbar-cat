@@ -184,7 +184,7 @@ mod tests {
             assert_eq!(&wav[12..16], b"fmt ");
             assert_eq!(&wav[36..40], b"data");
             let max_amp = wav[44..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
                 .max()
                 .unwrap_or(0);
@@ -200,7 +200,7 @@ mod tests {
             assert_eq!(&wav[0..4], b"RIFF");
             assert_eq!(&wav[8..12], b"WAVE");
             let max_amp = wav[44..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
                 .max()
                 .unwrap_or(0);

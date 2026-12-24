@@ -1,6 +1,6 @@
 use crate::seasons::{Holiday, Season, ToyKind};
 use crate::sim::{CatMood, CatState, Particle, ParticleKind, Popup, Toy, WeatherKind, WeatherParticle, CANVAS_H, FOOT_Y};
-use crate::styles::{get_cat_rig, Rgba, STYLES};
+use crate::styles::{get_cat_rig, CatRig, Rgba, STYLES};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -285,7 +285,7 @@ pub fn mat_rotate(rad: f32) -> windows::Foundation::Numerics::Matrix3x2 {
     windows::Foundation::Numerics::Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: 0.0, M32: 0.0 }
 }
 
-fn fill_poly(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pts: &[(f32, f32)], stroke: Option<(&ID2D1SolidColorBrush, f32)>) {
+pub fn fill_poly(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, pts: &[(f32, f32)], stroke: Option<(&ID2D1SolidColorBrush, f32)>) {
     if pts.len() < 3 {
         return;
     }
@@ -314,7 +314,7 @@ fn draw_quad_curve(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D1
     draw_cubic_curve(factory, rt, brush, stroke_style, p0, c1, c2, p2, width);
 }
 
-fn draw_cubic_curve(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, stroke_style: &ID2D1StrokeStyle, p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32), width: f32) {
+pub fn draw_cubic_curve(factory: &ID2D1Factory, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, stroke_style: &ID2D1StrokeStyle, p0: (f32, f32), c1: (f32, f32), c2: (f32, f32), p3: (f32, f32), width: f32) {
     unsafe {
         if let Ok(geom) = factory.CreatePathGeometry() {
             if let Ok(sink) = geom.Open() {
@@ -457,7 +457,6 @@ pub fn draw_season_weather(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn draw_season_ground(
     rt: &ID2D1RenderTarget,
     factory: &ID2D1Factory,
@@ -669,6 +668,11 @@ pub fn draw_style_cat(
         }
         rt.SetTransform(&mat_mul(m, prev));
 
+        let pose = crate::breeds::Pose { t, tail: tw, stride, closed_eyes, look_x };
+        if crate::breeds::draw_breed(rt, d, id, &p, &pose) {
+            rt.SetTransform(&prev);
+            return;
+        }
         let Ok(ba) = make_brush(rt, cf(p.a)) else { rt.SetTransform(&prev); return };
         let Ok(bb) = make_brush(rt, cf(p.b)) else { rt.SetTransform(&prev); return };
         let Ok(bc) = make_brush(rt, cf(p.c)) else { rt.SetTransform(&prev); return };
@@ -851,10 +855,52 @@ pub fn draw_style_cat(
     }
 }
 
+fn draw_charm(rt: &ID2D1RenderTarget, d: &D2DRenderer, charm: u8, rig: &CatRig, base: &windows::Foundation::Numerics::Matrix3x2) {
+    let sc = rig.hw / 14.0;
+    let at = |x: f32, y: f32| mat_mul(mat_mul(mat_scale(sc, sc), mat_translate(x, y)), *base);
+    unsafe {
+        let (Ok(main), Ok(edge), Ok(gem)) = (
+            make_brush(rt, hex_cf(match charm { 1 => 0xe0443e, 2 => 0xf4a3b8, _ => 0xf2c037 }, 1.0)),
+            make_brush(rt, hex_cf(match charm { 1 => 0x8e1f1c, 2 => 0x4f8a4b, _ => 0x8a6312 }, 1.0)),
+            make_brush(rt, hex_cf(match charm { 1 => 0xf7f3ea, 2 => 0xf7d154, _ => 0xd8322a }, 1.0)),
+        ) else { return };
+        match charm {
+            1 => {
+                rt.SetTransform(&at(rig.nx + 1.0, rig.ny));
+                fill_poly(&d.factory, rt, &main, &[(0.0, 0.0), (-5.4, -3.2), (-5.4, 3.2)], Some((&edge, 0.8)));
+                fill_poly(&d.factory, rt, &main, &[(0.0, 0.0), (5.4, -3.2), (5.4, 3.2)], Some((&edge, 0.8)));
+                rt.FillEllipse(&el(0.0, 0.0, 1.7, 1.7), &gem);
+            }
+            2 => {
+                rt.SetTransform(&at(rig.hx, rig.hy + 1.4));
+                rt.DrawLine(pt(-7.0, 0.8), pt(7.0, 0.8), &edge, 2.0, &d.stroke_round);
+                for i in 0..5 {
+                    let x = -6.4 + i as f32 * 3.2;
+                    let y = (x / 6.4).powi(2) * 1.4 - 0.9;
+                    rt.FillEllipse(&el(x, y, 2.0, 2.0), if i % 2 == 0 { &main } else { &gem });
+                    rt.FillEllipse(&el(x, y, 0.7, 0.7), if i % 2 == 0 { &gem } else { &main });
+                }
+            }
+            _ => {
+                rt.SetTransform(&at(rig.hx, rig.hy + 1.2));
+                fill_poly(
+                    &d.factory,
+                    rt,
+                    &main,
+                    &[(-5.6, 1.0), (-6.6, -6.4), (-2.8, -2.8), (0.0, -7.8), (2.8, -2.8), (6.6, -6.4), (5.6, 1.0)],
+                    Some((&edge, 0.8)),
+                );
+                rt.FillEllipse(&el(0.0, -1.2, 1.2, 1.2), &gem);
+            }
+        }
+    }
+}
+
 pub fn draw_seasonal_accessory(
     rt: &ID2D1RenderTarget,
     d: &D2DRenderer,
     c: &CatState,
+    season_fx: bool,
     season: Season,
     holiday: Option<Holiday>,
     t: f32,
@@ -876,6 +922,17 @@ pub fn draw_seasonal_accessory(
         }
         let base_m = mat_mul(m, prev);
         rt.SetTransform(&base_m);
+
+        // A friendship accessory picked by the user replaces the seasonal outfit.
+        if c.charm > 0 {
+            draw_charm(rt, d, c.charm, &rig, &base_m);
+            rt.SetTransform(&prev);
+            return;
+        }
+        if !season_fx {
+            rt.SetTransform(&prev);
+            return;
+        }
 
         let draw_scarf = |main_col: u32, stripe_col: u32| {
             let sx = rig.nx - rig.nw * 0.5;
@@ -1125,7 +1182,6 @@ pub fn draw_toy(rt: &ID2D1RenderTarget, d: &D2DRenderer, toy: &Toy) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn draw_cat_house(
     rt: &ID2D1RenderTarget,
     d: &D2DRenderer,

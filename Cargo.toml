@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-cat"
-version = "1.0.8"
+version = "1.1.0-beta.1"
 edition = "2021"
 description = "Con Meo Taskbar — native Windows 11 taskbar cat companion (Rust + Win32 + Direct2D)"
 
@@ -44,3 +44,10 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[lints.clippy]
+# Drawing helpers take plain coordinates; bundling them into structs would only hide them.
+too_many_arguments = "allow"
+field_reassign_with_default = "allow"
+needless_range_loop = "allow"
+enum_variant_names = "allow"
