@@ -1,6 +1,6 @@
 [package]
 name = "taskbar-cat"
-version = "1.1.0-beta.1"
+version = "1.1.0"
 edition = "2021"
 description = "Con Meo Taskbar — native Windows 11 taskbar cat companion (Rust + Win32 + Direct2D)"
 
