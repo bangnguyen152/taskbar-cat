@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bangnguyen152/taskbar-cat/releases/latest"><img src="https://img.shields.io/github/v/release/bangnguyen152/taskbar-cat?color=c42b20&label=phiên%20bản" alt="Phiên bản mới nhất"></a>
+  <a href="https://github.com/bangnguyen152/taskbar-cat/releases/latest"><img src="https://img.shields.io/github/v/release/bangnguyen152/taskbar-cat?color=c42b20&label=phi%C3%AAn%20b%E1%BA%A3n" alt="Phiên bản mới nhất"></a>
   <a href="https://github.com/bangnguyen152/taskbar-cat/actions/workflows/ci.yml"><img src="https://github.com/bangnguyen152/taskbar-cat/actions/workflows/ci.yml/badge.svg?branch=main" alt="Trạng thái CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/bangnguyen152/taskbar-cat?color=6b6660&label=giấy%20phép" alt="Giấy phép MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/bangnguyen152/taskbar-cat?color=6b6660&label=gi%E1%BA%A5y%20ph%C3%A9p" alt="Giấy phép MIT"></a>
 </p>
 
 <h3 align="center">
@@ -64,7 +64,7 @@ Có giao diện sáng và tối.
 
 ## Mèo làm được gì
 
-| | |
+| Tính năng | Chi tiết |
 |---|---|
 | **Chơi** | Vuốt ve, cho ăn, ném cuộn len. Các bé gặp nhau thì chào, đập tay, rượt đuổi hoặc ngủ cùng. |
 | **Thân hơn** | Chăm nhiều thì lên mức thân, mở khoá nơ, vòng hoa, vương miện. |
